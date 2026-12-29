@@ -1,17 +1,18 @@
 /*
  * DDNS（ddns-scripts）：实例为 ddns 配置的 service 段，写入走会话暂存；
- * 状态、日志由插件自带的 sight.ddns 读取；服务商取 /usr/share/ddns/default/*.json 的文件名。
- * 即时操作：整体启停（init）、单实例立即更新/停止（lucihelper，参数与 ACL 逐字对应）。
- * 服务商二选一：service_name（预置）或 update_url（自定义），切换时删除另一项。
+ * 状态、日志、当前地址与单实例启停由插件自带的 sight.ddns 处理；服务商取 /usr/share/ddns/default/*.json 的文件名。
+ * 即时操作：整体启停（sight.setInitAction）、单实例立即更新/停止（sight.ddns service_action）。
+ * 服务商为 service_name（预置）、update_url（自定义）或已有条目的 update_script（保持原样），切换时清理旧键。
  * 地址来源只管理 network / web 两种；interface、script 等其他来源整组保持原样。
  * 本机当前地址由 sight.ddns 的 get_current_ip 按条目配置检测，与更新进程同一套逻辑。
  */
 import { isHostname, isIPv4, isIPv6, probe, ignoreNotFound } from '@sight/sdk/lib';
 
 /* 启动项操作走宿主自带的 sight 对象（sight-ui ≥ 0.4.0，包依赖已约束） */
-const initAction = (client, name, action) => client.call('sight', 'setInitAction', { name, action });
-
-const HELPER = '/usr/lib/ddns/dynamic_dns_lucihelper.sh';
+async function initAction(client, name, action) {
+	const r = await client.call('sight', 'setInitAction', { name, action });
+	if (r?.error || r?.result === false) throw new Error(r?.error || 'Could not update the DDNS service');
+}
 
 /* 常用服务商排在选择列表前面（仅显示本机实际提供的） */
 export const FEATURED = ['duckdns.org', 'dynu.com', 'he.net', 'namecheap.com', 'dynv6.com', 'desec.io', 'oray.com', '3322.org'];
@@ -21,6 +22,25 @@ export const UNITS = ['minutes', 'hours', 'days'];
 const UNIT_SECONDS = { seconds: 1, minutes: 60, hours: 3600, days: 86400 };
 const DEFAULTS = { check: ['10', 'minutes'], force: ['72', 'hours'] };
 const seconds = (kind, interval, unit) => Number(String(interval ?? '').trim() || DEFAULTS[kind][0]) * (UNIT_SECONDS[unit || DEFAULTS[kind][1]] ?? NaN);
+
+/** 把部分服务商用的 host@domain / @domain 写法规整为合法 DNS 查询主机名 */
+export function defaultLookupHost(domain) {
+	return String(domain || '').trim().replace(/^@\.?/, '').replace(/@/g, '.');
+}
+
+/** 根据服务商名生成不冲突且避开 global 的 UCI 段名（≤ 32 字符） */
+export function uniqueSectionName(provider, existing = []) {
+	const raw = provider === 'custom' ? 'custom' : String(provider || '').replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+	const base = (raw || 'ddns').slice(0, 28);
+	const taken = new Set(['global', ...existing]);
+	if (!taken.has(base)) return base;
+	for (let i = 2; i < 1000; i++) {
+		const suffix = `_${i}`;
+		const candidate = base.slice(0, 32 - suffix.length) + suffix;
+		if (!taken.has(candidate)) return candidate;
+	}
+	return `${base.slice(0, 24)}_${Date.now() % 1000000}`;
+}
 
 /** 状态归纳：条目停用 / 自动更新关闭 / 正在运行 / 已同步 / 解析与本机地址不一致 / 等待首次更新 */
 export function entryState(entry, serviceEnabled, match) {
@@ -70,12 +90,14 @@ export function nextCheck(status) {
 export function createDdns(client, uci) {
 	function validate(s, existing) {
 		const e = [];
-		if (!s.id && !/^[a-zA-Z0-9_]{1,32}$/.test(s.name)) e.push('Name must be 1-32 letters, digits or underscores');
-		else if (!s.id && existing.includes(s.name)) e.push('A DDNS entry with this name already exists');
+		const name = String(s.name || '').trim();
+		if (!s.id && !/^[a-zA-Z0-9_]{1,32}$/.test(name)) e.push('Name must be 1-32 letters, digits or underscores');
+		else if (!s.id && (name === 'global' || existing.includes(name))) e.push('A DDNS entry with this name already exists');
 		if (s.provider === 'custom') { if (!/^https?:\/\/\S+$/.test(s.updateUrl.trim())) e.push('Enter an update URL starting with http:// or https://'); }
-		else if (!s.provider) e.push('Choose a provider');
-		/* 部分服务商要求 host@domain 等写法，只拒绝空值与空白 */
-		if (!s.domain.trim() || /\s/.test(s.domain)) e.push('Invalid domain');
+		else if (s.provider !== 'script' && !s.provider) e.push('Choose a provider');
+		/* 部分服务商要求 host@domain 等写法，去掉首尾空白后拒绝空值与内部空白 */
+		const dom = String(s.domain || '').trim();
+		if (!dom || /\s/.test(dom)) e.push('Invalid domain');
 		if (s.lookupHost.trim() && !isHostname(s.lookupHost.trim())) e.push('Invalid lookup host');
 		if (s.ipSource === 'web' && s.ipUrl.trim() && !/^https?:\/\/\S+$/.test(s.ipUrl.trim())) e.push('Enter a detection URL starting with http:// or https://');
 		/* ddns-scripts 把低于 5 分钟的检查间隔改回 5 分钟，强制更新间隔为 0（只运行一次）或不小于检查间隔 */
@@ -94,15 +116,23 @@ export function createDdns(client, uci) {
 		if (v || u !== DEFAULTS[kind][1]) values[`${kind}_unit`] = u; else remove.push(`${kind}_unit`);
 	}
 
-	/* 只写界面管理的键；未管理的选项（含 interface/script 等其他地址来源的整组设置）保持原样 */
+	/* 只写界面管理的键；未管理的选项（含 update_script 及 interface/script 等其他地址来源）保持原样 */
 	function plan(s) {
+		const dom = s.domain.trim();
 		const values = {
-			enabled: s.enabled ? '1' : '0', use_ipv6: s.ipv6 ? '1' : '0', domain: s.domain.trim(),
-			lookup_host: (s.lookupHost.trim() || s.domain.trim()),
+			enabled: s.enabled ? '1' : '0', use_ipv6: s.ipv6 ? '1' : '0', domain: dom,
+			lookup_host: (s.lookupHost.trim() || defaultLookupHost(dom)),
 		};
 		const remove = [];
-		if (s.provider === 'custom') { values.update_url = s.updateUrl.trim(); remove.push('service_name'); }
-		else { values.service_name = s.provider; remove.push('update_url'); }
+		if (s.provider === 'custom') {
+			values.update_url = s.updateUrl.trim();
+			remove.push('service_name');
+			if (s.updateScript) remove.push('update_script');
+		} else if (s.provider !== 'script') {
+			values.service_name = s.provider;
+			remove.push('update_url');
+			if (s.updateScript) remove.push('update_script');
+		}
 		for (const [k, v] of [['username', s.username], ['password', s.password]]) { if (v) values[k] = v; else remove.push(k); }
 		if (s.ipSource === 'network') Object.assign(values, { ip_source: 'network', ip_network: s.network, interface: s.network });
 		else if (s.ipSource === 'web') {
@@ -138,7 +168,8 @@ export function createDdns(client, uci) {
 			]);
 			const services = Object.values(cfg).filter(s => s['.type'] === 'service').map(s => ({
 				id: s['.name'], name: s['.name'], enabled: s.enabled === '1', ipv6: s.use_ipv6 === '1',
-				provider: s.update_url && !s.service_name ? 'custom' : (s.service_name || ''), updateUrl: s.update_url || '',
+				provider: s.service_name ? s.service_name : s.update_url ? 'custom' : s.update_script ? 'script' : '',
+				updateUrl: s.update_url || '', updateScript: s.update_script || '',
 				domain: s.domain || '', lookupHost: s.lookup_host || '', username: s.username || '', password: s.password || '',
 				network: s.ip_network || s.interface || 'wan',
 				/* ip_source 缺省时 ddns-scripts 按 network 处理 */
@@ -160,31 +191,30 @@ export function createDdns(client, uci) {
 				await uci.set('ddns', s.id, values);
 				if (remove.length) await uci.remove('ddns', s.id, remove).catch(ignoreNotFound);
 			} else {
-				await uci.add('ddns', 'service', s.name, values);
+				await uci.add('ddns', 'service', s.name.trim(), values);
 			}
 		},
 		async remove(id) { await uci.remove('ddns', id); },
-		async setEnabled(id, on) { await uci.set('ddns', id, { enabled: on ? '1' : '0' }); },
 		/** 整体启停：开机自启与运行状态一并切换（与 LuCI 行为一致） */
 		async toggleService(on) {
 			await initAction(client, 'ddns', on ? 'enable' : 'disable');
 			await initAction(client, 'ddns', on ? 'start' : 'stop');
 		},
-		/** 单实例立即更新 / 停止 */
+		/** 单实例立即更新 / 停止（经 sight.ddns 校验后执行） */
 		async run(name, action) {
 			if (!['start', 'stop'].includes(action)) throw new Error('Unknown action');
-			const r = await client.call('file', 'exec', { command: HELPER, params: ['-S', name, '--', action] });
-			if ((r.code ?? 0) !== 0) throw new Error((r.stderr || r.stdout || `exit ${r.code}`).trim());
+			const r = await client.call('sight.ddns', 'service_action', { service_name: name, action });
+			if (r?.result === false) throw new Error(r.error || `exit ${r.code ?? 1}`);
 		},
-		/** 服务商需要哪些凭据：按更新地址模板中的占位符判断；读不到时两项都显示 */
+		/** 服务商需要哪些凭据：任一地址族走脚本即保留账号与密码，否则按模板占位符判断；读不到时两项都显示 */
 		async providerInfo(name) {
-			if (!name || name === 'custom') return { username: true, password: true, ipv6: true };
+			if (!name || name === 'custom' || name === 'script') return { username: true, password: true, ipv6: true };
 			try {
 				const r = await client.call('file', 'read', { path: `/usr/share/ddns/default/${name}.json` });
 				const def = JSON.parse(r.data || '{}');
 				const urls = [def.ipv4?.url, def.ipv6?.url].filter(Boolean).join(' ');
-				const scripted = !urls && (def.ipv4?.script || def.ipv6?.script);
-				return { username: scripted || urls.includes('[USERNAME]'), password: scripted || urls.includes('[PASSWORD]'), ipv6: !!def.ipv6 };
+				const hasScript = Boolean(def.ipv4?.script || def.ipv6?.script);
+				return { username: hasScript || urls.includes('[USERNAME]'), password: hasScript || urls.includes('[PASSWORD]'), ipv6: !!def.ipv6 };
 			} catch { return { username: true, password: true, ipv6: true }; }
 		},
 		/** 本机当前地址（按条目的地址来源检测）；检测不到返回 null */

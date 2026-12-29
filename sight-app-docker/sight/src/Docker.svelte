@@ -53,8 +53,9 @@
 	const locked = $derived(!!busy || activity.busy || taskRunning);
 	/* 容器与镜像操作进行中阻止切页；后台任务在设备端进行，不阻止 */
 	useEditor(() => ({ dirty: pullOpen && !!pullRef.trim(), busy: !!busy }));
-	let alive = true, version = 0;
-	onDestroy(() => { alive = false; version++; });
+	let alive = true, version = 0, editVersion = 0;
+	let detailError = $state('');
+	onDestroy(() => { alive = false; version++; editVersion++; });
 
 	async function load() {
 		const request = ++version;
@@ -147,19 +148,25 @@
 	$effect(() => { if (watchUsage) { usagePoller.start(); return () => usagePoller.stop(); } });
 
 	/* 即时操作：执行后回读列表并重建详情 */
-	async function run(key, action, success) {
+	async function run(key, action, success, { inDetail = false } = {}) {
 		if (locked) return false;
 		busy = key; notice = null;
+		if (inDetail) detailError = '';
 		let ok = false;
 		try { await action(); ok = true; if (alive) notice = { tone: 'success', text: success }; }
-		catch (e) { if (alive) notice = { tone: 'error', text: errorText(e) }; }
+		catch (e) {
+			if (alive) {
+				const msg = errorText(e);
+				if (inDetail && detailId) detailError = msg; else notice = { tone: 'error', text: msg };
+			}
+		}
 		finally { if (alive) { busy = ''; confirm = null; await load(); detailVersion++; } }
 		return ok;
 	}
-	const act = (c, action) => run(c.id, () => svc.action(c.id, action), { start: t('Started %s', c.name), stop: t('Stopped %s', c.name), restart: t('Restarted %s', c.name) }[action]);
+	const act = (c, action, opts) => run(c.id, () => svc.action(c.id, action), { start: t('Started %s', c.name), stop: t('Stopped %s', c.name), restart: t('Restarted %s', c.name) }[action], opts);
 	async function removeContainer(c) {
 		const volumes = removeVolumes;
-		if (await run(c.id, () => svc.removeContainer(c.id, { force: c.state === 'running', volumes }), t('Deleted %s', c.name)) && detailId === c.id) detailId = null;
+		if (await run(c.id, () => svc.removeContainer(c.id, { force: c.state === 'running', volumes }), t('Deleted %s', c.name), { inDetail: detailId === c.id }) && detailId === c.id) detailId = null;
 	}
 	const removeImage = img => run(img.id, () => svc.removeImage(img.id), t('Removed image %s', img.tags[0] || short(img.id)));
 	async function prune() {
@@ -173,22 +180,32 @@
 	}
 	/* 启动/重启 Docker 守护进程：结束后回读 */
 	async function service(action) {
-		if (busy) return;
+		if (locked) return;
 		busy = 'service'; notice = null;
 		try { await action(); } catch (e) { if (alive) notice = { tone: 'error', text: errorText(e) }; }
 		finally { if (alive) { busy = ''; await load(); } }
+	}
+	/* 发起前带串行 inspect 的后台任务：准备期间同样上锁，防止重复提交 */
+	async function launchTask(key, start) {
+		if (locked) return;
+		busy = key; notice = null;
+		try {
+			const started = await start();
+			if (!alive) return;
+			busy = '';
+			await runTask(async () => started);
+		} catch (e) { if (alive) notice = { tone: 'error', text: errorText(e) }; }
+		finally { if (alive && busy === key) busy = ''; }
 	}
 	/* 更新：设备端拉取镜像，有新版才重建；抽屉随即关闭（重建后容器 ID 会变），进度显示在状态卡下方 */
 	async function update(c) {
 		confirm = null;
 		detailId = null;
-		try { await runTask(() => svc.update(c.id)); }
-		catch (e) { if (alive) notice = { tone: 'error', text: errorText(e) }; }
+		await launchTask(`update:${c.id}`, () => svc.update(c.id));
 	}
 	async function updateAll(list) {
 		confirm = null;
-		try { await runTask(() => svc.updateAll(list.map(c => c.id))); }
-		catch (e) { if (alive) notice = { tone: 'error', text: errorText(e) }; }
+		await launchTask('update-all', () => svc.updateAll(list.map(c => c.id)));
 	}
 	/* 数据目录的问题：放在不支持的文件系统上、被新挂载的盘盖住、或在内存里 */
 	const problem = $derived(data?.reachable ? rootProblem(data.rootStatus) : '');
@@ -196,13 +213,11 @@
 	let migrateSkipped = $state([]);
 	async function migrateTo(oldRoot) {
 		migrateSkipped = [];
-		try { await runTask(async () => { const r = await svc.migrate(oldRoot); if (alive) migrateSkipped = r.skipped; return r.task; }); }
-		catch (e) { if (alive) notice = { tone: 'error', text: errorText(e) }; }
+		await launchTask('migrate', async () => { const r = await svc.migrate(oldRoot); if (alive) migrateSkipped = r.skipped; return r.task; });
 	}
 	/* 补日志上限：按原配置批量重建 */
 	async function limitLogs(ids) {
-		try { await runTask(() => svc.limitLogs(ids)); }
-		catch (e) { if (alive) notice = { tone: 'error', text: errorText(e) }; }
+		await launchTask('limit-logs', () => svc.limitLogs(ids));
 	}
 	/* 检查更新：设备端向仓库查询各镜像标签的摘要（不下载），结束后回读列表即显示哪些有新版 */
 	async function checkUpdates() {
@@ -217,12 +232,12 @@
 		else if (kind === 'prune') prune();
 		else if (kind === 'update') update(item);
 		else if (kind === 'updateAll') updateAll(item);
-		else act(item, kind);
+		else act(item, kind, { inDetail: detailId === item.id });
 	}
 	function request(kind, item) { removeVolumes = false; confirm = { kind, item }; }
 
-	async function openDetail(c) { if (!await requestLeave() || !alive) return; detailId = c.id; }
-	async function closeDetail() { if (!await requestLeave() || !alive) return; detailId = null; }
+	async function openDetail(c) { if (!await requestLeave() || !alive) return; detailError = ''; detailId = c.id; }
+	async function closeDetail() { if (!await requestLeave() || !alive) return; detailError = ''; detailId = null; }
 	async function openCreate(image = '') { if (locked || !await requestLeave() || !alive) return; notice = null; createFrom = image; creating = true; }
 	async function closeCreate() { if (!await requestLeave() || !alive) return; creating = false; }
 	async function created({ name, image, started, startError }) {
@@ -238,11 +253,16 @@
 
 	async function openEdit(c) {
 		if (locked || !await requestLeave() || !alive) return;
+		const req = ++editVersion;
 		notice = null; editing = 'loading';
-		try { const r = await svc.editForm(c.id); if (alive && editing === 'loading') editing = { id: c.id, name: r.base.name, ...r }; }
-		catch (e) { if (alive) { editing = null; notice = { tone: 'error', text: errorText(e) }; } }
+		try {
+			const r = await svc.editForm(c.id);
+			if (alive && req === editVersion && editing === 'loading') editing = { id: c.id, name: r.base.name, ...r };
+		} catch (e) {
+			if (alive && req === editVersion) { editing = null; notice = { tone: 'error', text: errorText(e) }; }
+		}
 	}
-	async function closeEdit() { if (!await requestLeave() || !alive) return; editing = null; }
+	async function closeEdit() { if (!await requestLeave() || !alive) return; editVersion++; editing = null; }
 	/* 保存编辑：交给设备端重建任务，关闭抽屉与详情 */
 	async function saveEdit(form) {
 		const { id, base } = editing;
@@ -254,14 +274,23 @@
 	const composeStart = (name, action, volumes) => runTask(() => svc.composeStart(name, action, volumes));
 
 	async function openPull() { if (!await requestLeave() || !alive) return; pullRef = ''; pullErrors = []; pullOpen = true; }
-	async function closePull() { if (!await requestLeave() || !alive) return; pullOpen = false; }
+	async function closePull() { if (locked || !await requestLeave() || !alive) return; pullOpen = false; }
 	async function submitPull(e) {
 		e.preventDefault();
+		if (locked) return;
 		const ref = normalizeImage(pullRef);
 		pullErrors = isImageRef(ref) ? [] : [{ text: t('Enter a valid image name, for example nginx:latest'), field: 'pull-image' }];
 		if (!pullErrors.length) {
-			try { const started = await svc.pullStart(ref); if (!alive) return; pullOpen = false; pullRef = ''; runTask(async () => started); return; }
-			catch (err) { pullErrors = [{ text: errorText(err) }]; }
+			busy = 'pull';
+			try {
+				const started = await svc.pullStart(ref);
+				if (!alive) return;
+				busy = ''; pullOpen = false; pullRef = '';
+				runTask(async () => started);
+				return;
+			} catch (err) {
+				if (alive) { busy = ''; pullErrors = [{ text: errorText(err) }]; }
+			}
 		}
 		await tick(); pullSummary?.focus();
 	}
@@ -304,12 +333,12 @@
 
 {#snippet imageActions(row)}
 	{#if row.tags.length}<Button size="compact" disabled={locked} onclick={() => openCreate(row.tags[0])} data-action="create-from">{t('New container')}</Button>{/if}
-	<Button size="compact" disabled={locked || row.containers > 0} title={row.containers ? t('Used by containers') : undefined} onclick={() => request('image', row)}>{t('Remove')}</Button>
+	<Button size="compact" disabled={locked || row.containers > 0} title={row.containers ? t('Used by containers') : undefined} onclick={() => request('image', row)}>{t('Delete')}</Button>
 {/snippet}
 
 <Dialog open={!!confirm} tone={confirm?.kind === 'restart' || confirm?.kind === 'update' || confirm?.kind === 'updateAll' ? 'primary' : 'danger'} busy={locked}
 	title={confirm ? TITLES[confirm.kind](confirm) : ''} confirmLabel={confirm ? t(LABELS[confirm.kind]) : ''} cancelLabel={t('Cancel')}
-	{onconfirm} onclose={() => { if (!busy) confirm = null; }}>
+	{onconfirm} onclose={() => { if (!locked) confirm = null; }}>
 	{#if confirm?.kind === 'image'}{t('The image is deleted from the device. It can be downloaded again later.')}
 	{:else if confirm?.kind === 'stop'}{t('Services provided by this container become unavailable until it is started again.')}
 	{:else if confirm?.kind === 'restart'}{t('The container stops briefly and starts again.')}
@@ -335,11 +364,14 @@
 {:else if data === null}
 	<Feedback tone="info" message={t('The Docker service is not available on this device. Reinstall sight-app-docker.')} />
 {:else if data && !data.reachable}
-	<Card>
-		<StatusHero data-docker="down" icon="container" tone="muted" title={t('Docker is not running')} status={data.error || t('The Docker service cannot be reached.')}>
-			{#snippet actions()}<Button variant="primary" disabled={!!busy} onclick={() => service(() => svc.startService())}>{busy === 'service' ? t('Starting…') : t('Start Docker')}</Button>{/snippet}
-		</StatusHero>
-	</Card>
+	<div class="stack">
+		<Card>
+			<StatusHero data-docker="down" icon="container" tone="muted" title={t('Docker is not running')} status={data.error || t('The Docker service cannot be reached.')}>
+				{#snippet actions()}<Button variant="primary" disabled={locked} onclick={() => service(() => svc.startService())}>{busy === 'service' ? t('Starting…') : t('Start Docker')}</Button>{/snippet}
+			</StatusHero>
+		</Card>
+		<Settings {svc} {locked} onreload={load} />
+	</div>
 {:else if data}
 	<div class="stack">
 		<Card>
@@ -372,16 +404,16 @@
 						{#each troubled.slice(0, 3) as c (c.id)}<Button size="compact" onclick={() => openDetail(c)}>{c.name}</Button>{/each}
 					</Callout>
 				{/if}
-				<Card icon="container" flush>
+				<Card flush>
 					<Toolbar label={t('Containers')} count={[t('%d running', data.info.running), checked ? t('Checked for updates %s', date(checked)) : ''].filter(Boolean).join(' · ')} live={false}>
 						{#snippet search()}<Input type="search" size="compact" placeholder={t('Search by name, image or port')} bind:value={query} aria-label={t('Search containers')} data-container-search />{/snippet}
 						{#snippet actions()}
-							<Button size="compact" disabled={locked || !refs.length} onclick={checkUpdates} data-action="check-updates">{task?.kind === 'check' && taskRunning ? t('Checking…') : t('Check for updates')}</Button>
+							<Button size="compact" disabled={locked || !refs.length} title={!refs.length ? t('No image tags to check') : undefined} onclick={checkUpdates} data-action="check-updates">{task?.kind === 'check' && taskRunning ? t('Checking…') : t('Check for updates')}</Button>
 							{#if outdated.length}<Button size="compact" disabled={locked} onclick={() => request('updateAll', outdated)} data-action="update-all">{t('Update all (%d)', outdated.length)}</Button>{/if}
 							<Button variant="primary" size="compact" disabled={locked} onclick={() => openCreate()} data-action="create">{t('New container')}</Button>
 						{/snippet}
 					</Toolbar>
-					<Table headers={containerHeaders} rows={groups.standalone} cells={containerCells} rowKey={c => c.id} rowAttrs={containerAttrs}
+					<Table headers={containerHeaders} rate={[2]} rows={groups.standalone} cells={containerCells} rowKey={c => c.id} rowAttrs={containerAttrs}
 						cellContent={containerContent} actions={containerActions} actionsLabel={t('Actions')}
 						empty={query.trim() ? (groups.projects.length ? t('Matching containers are in the Compose projects below.') : t('No containers match the search.')) : groups.projects.length ? t('All containers belong to Compose projects, listed below.') : t('No containers yet. Create one from an image.')} />
 				</Card>
@@ -389,7 +421,7 @@
 					<Card icon="container" title={t('Compose project %s', g.name)} name={`compose-${g.name}`} flush>
 						{#snippet actions()}<Button size="compact" variant="ghost" onclick={() => changeSection('compose')}>{t('Manage')}</Button>{/snippet}
 						<div data-compose-group={g.name}>
-							<Table headers={containerHeaders} rows={g.containers} cells={containerCells} rowKey={c => c.id} rowAttrs={containerAttrs}
+							<Table headers={containerHeaders} rate={[2]} rows={g.containers} cells={containerCells} rowKey={c => c.id} rowAttrs={containerAttrs}
 								cellContent={containerContent} actions={containerActions} actionsLabel={t('Actions')} empty="" />
 						</div>
 					</Card>
@@ -400,14 +432,14 @@
 			{#if section === 'compose'}<Compose {svc} compose={data.compose} {task} {output} {locked} onstart={composeStart} onreload={load} />{/if}
 		</div>
 		<div id={`${tabsId}-panel-2`} role="tabpanel" aria-labelledby={`${tabsId}-tab-2`} hidden={section !== 'images'} tabindex="0">
-			<Card icon="container" flush>
+			<Card flush>
 				<Toolbar label={t('Images')} count={t('%d unused', unused)} live={false}>
 					{#snippet actions()}
 						<Button size="compact" disabled={locked || !unused} onclick={() => request('prune')} data-action="prune">{busy === 'prune' ? t('Removing…') : t('Remove unused')}</Button>
 						<Button variant="primary" size="compact" disabled={locked} onclick={openPull} data-action="pull">{t('Download image')}</Button>
 					{/snippet}
 				</Toolbar>
-				<Table headers={[t('Image'), 'ID', t('Size'), t('Created'), t('Used by')]} rows={data.images} cells={imageCells} rowKey={i => i.id}
+				<Table headers={[t('Image'), 'ID', t('Size'), t('Created'), t('Used by')]} rate={[2]} rows={data.images} cells={imageCells} rowKey={i => i.id}
 					rowAttrs={i => ({ 'data-image': i.tags[0] || short(i.id) })} actions={imageActions} actionsLabel={t('Actions')} empty={t('No images')} />
 			</Card>
 		</div>
@@ -415,16 +447,16 @@
 			{#if section === 'resources'}<Resources {svc} networks={data.networks} volumes={data.volumes} {locked} onreload={load} />{/if}
 		</div>
 		<div id={`${tabsId}-panel-4`} role="tabpanel" aria-labelledby={`${tabsId}-tab-4`} hidden={section !== 'storage'} tabindex="0">
-			{#if section === 'storage'}<Storage {svc} storage={data.storage} root={data.info.root} {locked} onreload={load} onlimitlogs={limitLogs} />{/if}
+			{#if section === 'storage'}<Storage {svc} storage={data.storage} images={data.images} containers={data.containers} rawVolumes={data.rawVolumes} root={data.info.root} {locked} onreload={load} onlimitlogs={limitLogs} />{/if}
 		</div>
 		<div id={`${tabsId}-panel-5`} role="tabpanel" aria-labelledby={`${tabsId}-tab-5`} hidden={section !== 'settings'} tabindex="0">
-			{#if section === 'settings'}<Settings {svc} root={data.info.root} mirrors={data.info.mirrors} rootStatus={data.rootStatus} hasData={!!(data.containers.length || data.volumes?.length)} onreload={load} onmigrate={migrateTo} />{/if}
+			{#if section === 'settings'}<Settings {svc} root={data.info.root} mirrors={data.info.mirrors} rootStatus={data.rootStatus} hasData={!!(data.containers.length || data.volumes?.length)} {locked} onreload={load} onmigrate={migrateTo} />{/if}
 		</div>
 
-		<Drawer error={notice?.tone === 'error' ? notice.text : ''} open={!!detail} title={detail?.name || ''} onclose={closeDetail}>
+		<Drawer error={detailError} open={!!detail} title={detail?.name || ''} onclose={closeDetail}>
 			{#if detail}
 				{#key `${detail.id}:${detailVersion}`}
-					<ContainerDetail {svc} container={detail} memTotal={data.info.memory} usage={usage[detail.id] ?? null} {locked} updateAvailable={updates[detail.id] === 'available'} onrequest={kind => request(kind, detail)} onstart={() => act(detail, 'start')} onedit={() => openEdit(detail)} />
+					<ContainerDetail {svc} container={detail} memTotal={data.info.memory} usage={usage[detail.id] ?? null} {locked} updateAvailable={updates[detail.id] === 'available'} onrequest={kind => request(kind, detail)} onstart={() => act(detail, 'start', { inDetail: true })} onedit={() => openEdit(detail)} />
 				{/key}
 			{/if}
 		</Drawer>
@@ -444,14 +476,15 @@
 
 		<Drawer open={pullOpen} title={t('Download image')} onclose={closePull}>
 			{#if pullOpen}
+				{@const pullErr = pullErrors.find(e => e.field === 'pull-image')?.text || ''}
 				<form class="form" onsubmit={submitPull} aria-label={t('Download image')} data-pull-form>
 					<ErrorSummary errors={pullErrors} bind:this={pullSummary} />
 					<ImageSearch {svc} selected={normalizeImage(pullRef)} onpick={ref => { pullRef = ref; pullErrors = []; }} />
-					<Field id="pull-image" label={t('Image')} help={t('From Docker Hub unless a registry is given, for example ghcr.io/owner/app:tag. Without a tag, latest is used.')}>
-						<Input id="pull-image" name="pullImage" bind:value={pullRef} placeholder="nginx:latest" spellcheck="false" autocomplete="off" aria-describedby="pull-image-help" />
+					<Field id="pull-image" label={t('Image')} error={pullErr} help={t('From Docker Hub unless a registry is given, for example ghcr.io/owner/app:tag. Without a tag, latest is used.')}>
+						<Input id="pull-image" name="pullImage" bind:value={pullRef} disabled={locked} placeholder="nginx:latest" spellcheck="false" autocomplete="off" aria-invalid={!!pullErr} aria-describedby={pullErr ? 'pull-image-help pull-image-error' : 'pull-image-help'} />
 					</Field>
 					<p class="muted">{t('The download continues on the device in the background. You can leave this page; progress is shown at the top of this page.')}</p>
-					<FormActions oncancel={closePull} saveLabel={t('Download')} />
+					<FormActions busy={locked} oncancel={closePull} saveLabel={t('Download')} />
 				</form>
 			{/if}
 		</Drawer>

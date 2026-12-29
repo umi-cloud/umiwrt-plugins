@@ -1,0 +1,20 @@
+#!/bin/sh
+# 校验一次性终端令牌并立即删除令牌文件，再进入 root 登录环境。
+# 令牌存放在 0700 目录下的 0600 文件中，不出现在 ttyd 进程命令行里。
+
+[ "$#" -eq 2 ] || exit 1
+id="$1"
+got="$2"
+
+case "$id" in
+	*[!a-f0-9]*) exit 1 ;;
+esac
+[ "${#id}" -eq 16 ] || exit 1
+
+tokfile="/var/run/sight-ttyd/${id}.token"
+[ -f "$tokfile" ] && [ ! -L "$tokfile" ] || exit 1
+IFS= read -r want < "$tokfile" || exit 1
+[ -n "$want" ] && [ "$got" = "$want" ] || exit 1
+
+rm -f "$tokfile"
+exec /bin/login -f root

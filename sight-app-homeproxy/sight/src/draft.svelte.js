@@ -20,6 +20,15 @@ export function createDraft(next, { key = v => JSON.stringify(v) } = {}) {
 	let baseline = $state(key(initial));
 	let seen = editing.discarded;
 	const dirty = $derived(key(value) !== baseline);
+	/* 用户确认「放弃改动」时立即重置草稿，避免隐藏分区保留过期脏态 */
+	$effect(() => {
+		if (editing.discarded !== seen) {
+			seen = editing.discarded;
+			const n = untrack(next);
+			value = n;
+			baseline = key(n);
+		}
+	});
 	return {
 		get value() { return value; },
 		set value(v) { value = v; },
@@ -37,6 +46,17 @@ export function createDraft(next, { key = v => JSON.stringify(v) } = {}) {
 		},
 		reset() { value = next(); baseline = key(value); },
 	};
+}
+
+/** 响应全局「放弃改动」事件，清理组件自带的辅助输入草稿或未保存排序 */
+export function onDiscard(fn) {
+	let seen = editing.discarded;
+	$effect(() => {
+		if (editing.discarded !== seen) {
+			seen = editing.discarded;
+			untrack(fn);
+		}
+	});
 }
 
 /**

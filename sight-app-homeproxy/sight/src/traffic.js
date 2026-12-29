@@ -47,13 +47,17 @@ export function routingKey(f) {
 export function validateRouting(r, nodes, features = null) {
 	const e = [];
 	if (!MODES.includes(r.mode) && r.mode !== CUSTOM) e.push({ msg: 'Unknown routing mode', field: 'mode' });
+	else if (features && r.mode === 'gfwlist' && features.hp_has_dnsmasq_nftset === false)
+		e.push({ msg: 'GFWList requires dnsmasq-full with nftset support.', field: 'mode' });
 	if (r.proxyMode !== undefined && !PROXY_MODES.includes(r.proxyMode)) e.push({ msg: 'Unknown proxy mode', field: 'proxyMode' });
-	else if (features && (r.proxyMode === 'redirect_tun' || r.proxyMode === 'tun') && features.hp_has_tun === false)
-		e.push({ msg: 'TUN mode cannot be used. Install kmod-tun.', field: 'proxyMode' });
+	else if (features && (r.proxyMode === 'redirect_tun' || r.proxyMode === 'tun') && (features.hp_has_tun === false || features.hp_has_ip_full === false))
+		e.push({ msg: features.hp_has_tun === false ? 'TUN mode cannot be used. Install kmod-tun.' : 'TUN mode requires ip-full.', field: 'proxyMode' });
 	if (r.ports === 'custom' && !isPortList(r.portsCustom)) e.push({ msg: 'Enter ports such as 443 or 8000-9000, separated by commas', field: 'portsCustom' });
 	/* 自定义模式的出站与 DNS 在自定义分流里管理 */
 	if (r.mode === CUSTOM) return e;
 	if (![SAME, OFF, URLTEST].includes(r.udpNode) && !nodes.some(n => n.id === r.udpNode)) e.push({ msg: 'Choose a UDP node', field: 'udpNode' });
+	else if (features && (r.proxyMode || DEFAULT_PROXY_MODE) === 'redirect_tproxy' && r.udpNode !== OFF && features.hp_has_tproxy === false)
+		e.push({ msg: 'UDP traffic cannot go through the proxy. Install kmod-nft-tproxy.', field: 'udpNode' });
 	if (!isDnsServer(r.dnsServer)) e.push({ msg: 'Invalid DNS server', field: 'dnsCustom' });
 	if (r.mode === 'bypass_mainland_china' && !isDnsServer(r.chinaDnsServer)) e.push({ msg: 'Invalid China DNS server', field: 'chinaCustom' });
 	return e;

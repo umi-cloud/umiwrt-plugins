@@ -1,6 +1,6 @@
 <script>
 	import { untrack } from 'svelte';
-	import { t, Input, Select, Checkbox, Field, FormSection, FormActions, ErrorSummary, Disclosure, DynamicList, Feedback } from '@sight/sdk';
+	import { t, useEditor, Input, Select, Checkbox, Field, FormSection, FormActions, ErrorSummary, Disclosure, DynamicList, Feedback } from '@sight/sdk';
 	import { ruleForm, dnsRuleForm, planRule, planDnsRule, validateRule, validateDnsRule, conditions, BLOCK_TARGET, KEEP_TARGET, DIRECT, BUILTIN_DNS, NETWORKS } from './routing.js';
 	import { dnsName, listText } from './labels.js';
 	import { createForm, showErrors } from './draft.svelte.js';
@@ -18,20 +18,34 @@
 	};
 	const draft = createForm(initial);
 	const form = draft.value;
+	let drafts = $state({});
+	const hasDraftText = $derived(Object.values(drafts).some(v => v?.trim()));
+	useEditor(() => ({ dirty: hasDraftText }));
 	let errors = $state([]), summary = $state(), advancedOpen = $state(false);
 	const fid = k => `${prefix}-${k}`;
 	/* 当前去向是否在选项里；不在时（引用的对象已删）仍列出，避免下拉框把它悄悄换掉 */
 	const knownTarget = v => !v || [KEEP_TARGET, BLOCK_TARGET, DIRECT, ...BUILTIN_DNS].includes(v) || (dns ? custom.dnsServers : custom.outbounds).some(x => x.id === v);
 	const err = k => errors.find(e => e.field === fid(k))?.text || '';
-	/* 表单之外的条件（进程、端口范围、正则等）：保存时原样保留 */
+	const OTHER_LABELS = {
+		domain_regex: 'Domain pattern', source_ip_is_private: 'Local devices', port_range: 'Port range',
+		source_port: 'Source port', source_port_range: 'Source ports', protocol: 'Protocol',
+		process_name: 'Process', process_path: 'Process', process_path_regex: 'Process',
+		user: 'User', ip_version: 'IP version', query_type: 'Query type',
+	};
+	/* 表单之外的条件（进程、端口范围、正则等）：保存时原样保留，提示语映射为可读名称 */
 	const { others, action } = untrack(() => {
 		const managed = dns ? ['domain_suffix', 'domain', 'domain_keyword', 'source_ip_cidr', 'rule_set'] : ['domain_suffix', 'domain', 'domain_keyword', 'ip_cidr', 'source_ip_cidr', 'port', 'rule_set', 'network', 'ip_is_private'];
-		return { others: raw ? conditions(raw, dns).filter(([k]) => !managed.includes(k)).map(([k]) => k) : [], action: raw?.action || 'route' };
+		return { others: raw ? [...new Set(conditions(raw, dns).filter(([k]) => !managed.includes(k)).map(([k]) => t(OTHER_LABELS[k] || k)))] : [], action: raw?.action || 'route' };
 	});
 
 	async function submit(event) {
 		event.preventDefault();
 		if (locked) return;
+		for (const [k, rawDraft] of Object.entries(drafts)) {
+			const v = rawDraft?.trim();
+			if (v && Array.isArray(form[k]) && !form[k].includes(v)) form[k] = [...form[k], v];
+			drafts[k] = '';
+		}
 		const list = dns ? validateDnsRule(form, custom, raw || {}) : validateRule(form, custom, raw || {});
 		({ errors } = await showErrors(list, fid, { summary, openAdvanced: () => advancedOpen = true }));
 		if (errors.length) return;
@@ -41,7 +55,7 @@
 
 {#snippet many(key, label, placeholder, help = '')}
 	<Field id={fid(key)} {label} {help} error={err(key)}>
-		<DynamicList id={fid(key)} bind:values={form[key]} disabled={locked} {placeholder} spellcheck="false" autocomplete="off" aria-invalid={!!err(key)} aria-describedby={help ? `${fid(key)}-help` : undefined} />
+		<DynamicList id={fid(key)} bind:values={form[key]} bind:draft={drafts[key]} disabled={locked} {placeholder} spellcheck="false" autocomplete="off" aria-invalid={!!err(key)} aria-describedby={help ? `${fid(key)}-help` : undefined} />
 	</Field>
 {/snippet}
 
@@ -104,7 +118,7 @@
 	</Disclosure>
 	<Checkbox bind:checked={form.enabled} disabled={locked}>{t('Turned on')}</Checkbox>
 
-	<FormActions busy={saving} disabled={locked || (!draft.dirty && !!raw)} {oncancel} saveLabel={raw ? t('Save') : t('Add rule')}
+	<FormActions busy={saving} disabled={locked || (!draft.dirty && !hasDraftText && !!raw)} {oncancel} saveLabel={raw ? t('Save') : t('Add rule')}
 		description={t('Rules are checked from top to bottom; the first match wins.')} />
 </form>
 

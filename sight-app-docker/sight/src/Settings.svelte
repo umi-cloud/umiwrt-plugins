@@ -1,6 +1,6 @@
 <script>
-	import { onDestroy, tick } from 'svelte';
-	import { t, errorText, useEditor, activity, pending, saveFlow, Button, Callout, Card, Checkbox, Dialog, DynamicList, ErrorSummary, Feedback, FormActions, Input, SettingRow, SettingsGroup, Table } from '@sight/sdk';
+	import { onMount, onDestroy, tick } from 'svelte';
+	import { t, errorText, editing, useEditor, activity, pending, saveFlow, Button, Callout, Card, Checkbox, Dialog, DynamicList, ErrorSummary, Feedback, FormActions, Input, SettingRow, SettingsGroup, Table } from '@sight/sdk';
 	import { fmtBytes } from '@sight/sdk/lib';
 	import { sameDir, diskOf, DEFAULT_DATA_ROOT } from './storage.js';
 	import { validateSettings, pendingRestart, MIRROR_PRESETS } from './settings.js';
@@ -10,7 +10,7 @@
 	   数据目录按分区选：已挂载的直接用，未挂载的先经宿主存储接口挂到 /mnt 下（开机自动挂载）。
 	   换数据目录时可勾选迁移：保存后交给页面的迁移任务（onmigrate，重启 Docker 并按配置重建），不勾选则提示重启。
 	   rootStatus：Docker 正在用的数据目录所在的文件系统（被新挂载的盘盖住时提示重启）；hasData：是否有容器或卷可迁 */
-	let { svc, root = '', mirrors = [], rootStatus = null, hasData = false, onreload, onmigrate } = $props();
+	let { svc, root = '', mirrors = [], rootStatus = null, hasData = false, locked: parentLocked = false, onreload, onmigrate } = $props();
 	let migrate = $state(true);
 	let mounting = $state('');
 	let mountError = $state('');
@@ -24,11 +24,18 @@
 	let restarting = $state(false);
 	let confirmRestart = $state(false);
 	let restartError = $state('');
-	let alive = true, version = 0;
+	let alive = true, version = 0, seenDiscard = editing.discarded;
 	onDestroy(() => { alive = false; version++; });
-	const locked = $derived(busy || restarting || activity.busy);
+	const locked = $derived(parentLocked || busy || restarting || activity.busy);
 	const dirty = $derived(!!draft && (JSON.stringify(draft) !== JSON.stringify({ mirrors: base.mirrors, dataRoot: base.dataRoot }) || !!mirrorDraft.trim()));
 	useEditor(() => ({ dirty, busy: busy || restarting }));
+	/* 用户确认放弃未保存改动（切页或切换标签）时重置本地草稿 */
+	$effect(() => {
+		if (editing.discarded !== seenDiscard) {
+			seenDiscard = editing.discarded;
+			if (base) { draft = { mirrors: [...base.mirrors], dataRoot: base.dataRoot }; mirrorDraft = ''; errors = []; }
+		}
+	});
 
 	async function load() {
 		const request = ++version;
@@ -42,7 +49,7 @@
 
 	/* 数据盘建议：列出可放 Docker 数据的已挂载盘，一键填入 <挂载点>/docker；数据目录不在任何数据盘上时提示 */
 	let disks = $state(null);
-	svc.loadDisks().then(d => { if (alive) disks = d; });
+	onMount(() => { svc.loadDisks().then(d => { if (alive) disks = d; }); });
 	const size = b => b >= 1099511627776 ? (b / 1099511627776).toFixed(1) + ' TB' : fmtBytes(b);
 	const draftDisk = $derived(disks && draft ? diskOf(draft.dataRoot.trim(), disks.usable) : null);
 	function useDisk(d) { if (!locked) draft.dataRoot = d.mount.replace(/\/+$/, '') + '/docker'; }
@@ -65,10 +72,10 @@
 	const diskRows = $derived(disks ? [...disks.usable.map(d => ({ ...d, mounted: true })), ...disks.unmounted.map(d => ({ ...d, mounted: false }))] : []);
 	const diskCells = d => [{ lines: [d.title, d.device] }, { text: d.fstype }, { text: d.mounted ? t('%s free of %s', size(d.free), size(d.size)) : size(d.size) }, { text: d.mounted ? d.mount : t('Not mounted'), mono: d.mounted }];
 	const configuredRoot = $derived(base ? base.dataRoot || DEFAULT_DATA_ROOT : '');
-	const rootChanged = $derived(!!draft && !sameDir(draft.dataRoot.trim() || DEFAULT_DATA_ROOT, root));
+	const rootChanged = $derived(!!root && !!draft && !sameDir(draft.dataRoot.trim() || DEFAULT_DATA_ROOT, root));
 	/* 本次保存会换数据目录（与 Docker 正在用的不同，且是改动过的） */
 	const moving = $derived(rootChanged && !!base && draft.dataRoot.trim() !== base.dataRoot);
-	const restart = $derived(base ? [...pendingRestart(base, { root, mirrors }), ...(rootStatus?.shadowed ? ['shadowed'] : [])] : []);
+	const restart = $derived(base && root ? [...pendingRestart(base, { root, mirrors }), ...(rootStatus?.shadowed ? ['shadowed'] : [])] : []);
 	const restartText = $derived(restart.includes('shadowed') ? t('A disk was mounted over %s while Docker was running, so Docker still uses the old location. Restart Docker to use the disk; images need to be downloaded again.', root)
 		: restart.includes('data-root') ? t('Docker is still using %s. Restart Docker to switch to %s.', root, configuredRoot)
 		: t('Docker is still using the previous registry mirrors. Restart Docker to apply the change.'));
@@ -98,10 +105,10 @@
 			done: load,
 			alive: () => alive,
 		});
-		if (!ok || !alive) return;
+		if (!ok || !alive || pending.phase !== 'confirmed') return;
 		/* 换了数据目录且勾选迁移：交给迁移任务（会重启 Docker），不再提示手动重启 */
 		if (move) { onmigrate(root); return; }
-		await recheck();
+		if (root) await recheck();
 	}
 	/* 应用后 dockerd 由 procd 异步 reload：重读运行值，几秒内仍不一致才提示重启 */
 	let checking = $state(false);
@@ -171,28 +178,30 @@
 				</SettingRow>
 			</SettingsGroup>
 			<SettingsGroup title={t('Storage')}>
-				<SettingRow id="docker-data-root" label={t('Data directory')} description={t('Where images, containers and volumes are stored. Use a disk with enough space.')} error={fieldError('docker-data-root')}>
-					<Input id="docker-data-root" name="dockerDataRoot" bind:value={draft.dataRoot} disabled={locked} placeholder={DEFAULT_DATA_ROOT} spellcheck="false" autocomplete="off"
-						aria-describedby="docker-data-root-description" aria-invalid={!!fieldError('docker-data-root')} />
-				</SettingRow>
-				{#if diskRows.length}
-					<div data-docker-disks>
-						<Table headers={[t('Disk'), t('File system'), t('Space'), t('Mount point')]} rows={diskRows} rowKey={d => d.device} cells={diskCells} actions={diskActions} actionsLabel={t('Actions')} />
-					</div>
-					{#if mountError}<Feedback tone="error" message={mountError} compact />{/if}
-					{#if !draftDisk}<Callout tone="warning" message={t('The data directory is not on any disk above. On the router’s internal storage, space is small and containers usually cannot be created at all. Use one of the disks above.')} />{/if}
-				{/if}
-				{#if disks?.unsupported.length}
-					<p class="muted" data-docker-disks="unsupported">{t('Disks formatted as %s cannot hold Docker data. Format one as ext4 on the Storage page.', [...new Set(disks.unsupported.map(d => d.fstype))].join(', '))} <a href="#/storage">{t('Open Storage')}</a></p>
-				{/if}
-				{#if moving}
-					{#if hasData}<Checkbox bind:checked={migrate} disabled={locked} data-migrate>{t('Move the containers and volumes to the new directory (images are downloaded again)')}</Checkbox>{/if}
-					{#if hasData && migrate}
-						<p class="muted" data-migrate-note>{t('After saving, Docker restarts with the new directory, the containers are recreated there with the same settings and volume data is copied. Containers created from an image ID cannot be moved. The old directory is kept.')}</p>
-					{:else}
-						<Callout tone="warning" message={t('After the change and a restart of Docker, existing images and containers are no longer shown. They stay in %s and come back if you switch back.', root)} />
+				<div class="storage-body">
+					<SettingRow id="docker-data-root" label={t('Data directory')} description={t('Where images, containers and volumes are stored. Use a disk with enough space.')} error={fieldError('docker-data-root')}>
+						<Input id="docker-data-root" name="dockerDataRoot" bind:value={draft.dataRoot} disabled={locked} placeholder={DEFAULT_DATA_ROOT} spellcheck="false" autocomplete="off"
+							aria-describedby="docker-data-root-description" aria-invalid={!!fieldError('docker-data-root')} />
+					</SettingRow>
+					{#if diskRows.length}
+						<div data-docker-disks>
+							<Table headers={[t('Disk'), t('File system'), t('Space'), t('Mount point')]} rate={[2]} rows={diskRows} rowKey={d => d.device} cells={diskCells} actions={diskActions} actionsLabel={t('Actions')} />
+						</div>
+						{#if mountError}<Feedback tone="error" message={mountError} compact />{/if}
+						{#if !draftDisk}<Callout tone="warning" message={t('The data directory is not on any disk above. On the router’s internal storage, space is small and containers usually cannot be created at all. Use one of the disks above.')} />{/if}
 					{/if}
-				{/if}
+					{#if disks?.unsupported.length}
+						<p class="muted" data-docker-disks="unsupported">{t('Disks formatted as %s cannot hold Docker data. Format one as ext4 on the Storage page.', [...new Set(disks.unsupported.map(d => d.fstype))].join(', '))} <a href="#/system?tab=storage">{t('Open Storage')}</a></p>
+					{/if}
+					{#if moving}
+						{#if hasData}<Checkbox bind:checked={migrate} disabled={locked} data-migrate>{t('Move the containers and volumes to the new directory (images are downloaded again)')}</Checkbox>{/if}
+						{#if hasData && migrate}
+							<p class="muted" data-migrate-note>{t('After saving, Docker restarts with the new directory, the containers are recreated there with the same settings and volume data is copied. Containers created from an image ID cannot be moved. The old directory is kept.')}</p>
+						{:else}
+							<Callout tone="warning" message={t('After the change and a restart of Docker, existing images and containers are no longer shown. They stay in %s and come back if you switch back.', root)} />
+						{/if}
+					{/if}
+				</div>
 			</SettingsGroup>
 			<FormActions busy={locked} disabled={!dirty} oncancel={reset} description={t('Changes take effect when you save. If the device becomes unreachable, they roll back automatically.')} />
 		</form>
@@ -201,6 +210,7 @@
 
 <style lang="less">
 	.form { display: flex; flex-direction: column; gap: var(--sp-5); }
+	.storage-body { display: flex; flex-direction: column; gap: var(--sp-4); min-width: 0; }
 	.mirrors { display: flex; flex-direction: column; gap: var(--sp-2); }
 	.presets { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
 	.muted { margin: 0; color: var(--text-muted); font-size: var(--fs-xs); }

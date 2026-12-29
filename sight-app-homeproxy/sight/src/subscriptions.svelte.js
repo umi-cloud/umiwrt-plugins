@@ -11,9 +11,16 @@ export function createSubscriptions(svc, { getSubscriptions, run, reload, notify
 	let alive = true, before = null;
 
 	async function load() {
-		let s = null;
-		try { s = await svc.subscriptionStatus(); } catch { /* 读不到时不显示更新结果 */ }
-		if (alive) status = s;
+		let s = null, busy = false;
+		try { [s, busy] = await Promise.all([svc.subscriptionStatus(), svc.subscriptionUpdating().catch(() => false)]); }
+		catch { /* 读不到时不显示更新结果 */ }
+		if (!alive) return null;
+		status = s;
+		if (busy && !updating) {
+			before = s?.time ?? null;
+			updating = true;
+			poller.start();
+		}
 		return s;
 	}
 
@@ -45,7 +52,12 @@ export function createSubscriptions(svc, { getSubscriptions, run, reload, notify
 		before = status?.time ?? null;
 		const r = await run(() => svc.startSubscriptionUpdate());
 		if (!r.ok || !alive) return;
-		if (r.value === false) { notify({ tone: 'info', text: t('A subscription update is already running.') }); return; }
+		if (r.value === false) {
+			notify({ tone: 'info', text: t('A subscription update is already running.') });
+			updating = true;
+			poller.start();
+			return;
+		}
 		updating = true;
 		poller.start();
 	}

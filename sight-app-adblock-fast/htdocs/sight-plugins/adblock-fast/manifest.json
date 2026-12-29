@@ -1,7 +1,7 @@
 {
 	"id": "adblock-fast",
 	"sdk": 1,
-	"version": "1.3.1+8cac176f",
+	"version": "1.3.1+c024d635",
 	"path": "/adblock-fast",
 	"title": "Ad blocking",
 	"description": "Block ads and trackers for every device on your network using DNS block-lists.",
@@ -26,7 +26,7 @@
 				"action": "Type"
 			},
 			"types": [
-				"config",
+				"adblock-fast",
 				"file_url"
 			]
 		}

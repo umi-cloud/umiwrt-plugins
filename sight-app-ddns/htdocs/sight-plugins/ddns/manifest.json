@@ -1,7 +1,7 @@
 {
 	"id": "ddns",
 	"sdk": 1,
-	"version": "1.2.0+6cbb1c66",
+	"version": "1.2.0+c1f47183",
 	"path": "/ddns",
 	"title": "DDNS",
 	"description": "Keep domain names pointing at your changing public address.",
@@ -25,7 +25,6 @@
 				"ip_source": "IP source",
 				"ip_network": "Network",
 				"interface": "Interface",
-				"update_url": "Update URL",
 				"ip_url": "Detection URL",
 				"check_interval": "Check interval",
 				"check_unit": "Check interval unit",

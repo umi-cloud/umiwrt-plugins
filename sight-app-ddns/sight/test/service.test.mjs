@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createDdns } from '../src/service.js';
+import { createDdns, defaultLookupHost, uniqueSectionName } from '../src/service.js';
 
 const notFound = Object.assign(new Error('Object not found'), { kind: 'rpc', code: -32000 });
 
@@ -16,15 +16,25 @@ test('DDNS 校验与写入计划：服务商二选一、凭据为空走 delete�
 	const s = { ...BASE };
 	assert.deepEqual(d.validate(s, []), []);
 	assert.deepEqual(d.validate({ ...s, name: 'bad-name' }, []), ['Name must be 1-32 letters, digits or underscores']);
+	assert.deepEqual(d.validate({ ...s, name: 'global' }, []), ['A DDNS entry with this name already exists']);
 	assert.deepEqual(d.validate(s, ['home']), ['A DDNS entry with this name already exists']);
 	assert.deepEqual(d.validate({ ...s, provider: 'custom', updateUrl: 'ftp://x' }, []), ['Enter an update URL starting with http:// or https://']);
 	assert.deepEqual(d.validate({ ...s, provider: '' }, []), ['Choose a provider']);
 	assert.deepEqual(d.validate({ ...s, domain: 'a b' }, []), ['Invalid domain']);
+	assert.deepEqual(d.validate({ ...s, domain: ' home.example.com ' }, []), []);
+	assert.equal(defaultLookupHost('home@example.com'), 'home.example.com');
+	assert.equal(defaultLookupHost('@example.com'), 'example.com');
+	assert.equal(uniqueSectionName('duckdns.org', ['duckdns_org']), 'duckdns_org_2');
+	assert.equal(uniqueSectionName('global', []), 'global_2');
 	const { values, remove } = d.plan(s);
 	assert.equal(values.lookup_host, 'home.example.com');
+	assert.equal(d.plan({ ...s, domain: 'home@example.com' }).values.lookup_host, 'home.example.com');
 	assert.equal(values.service_name, 'cloudflare.com-v4');
 	assert.deepEqual(remove, ['update_url', 'username', ...ADVANCED_REMOVE]);
 	assert.deepEqual(d.plan({ ...s, provider: 'custom', updateUrl: 'https://x/?ip=[IP]' }).remove, ['service_name', 'username', ...ADVANCED_REMOVE]);
+	const scriptPlan = d.plan({ ...s, id: 'sc', provider: 'script', updateScript: '/bin/upd.sh' });
+	assert.ok(!('service_name' in scriptPlan.values) && !('update_url' in scriptPlan.values) && !scriptPlan.remove.includes('update_script'));
+	assert.ok(d.plan({ ...s, id: 'sc', provider: 'duckdns.org', updateScript: '/bin/upd.sh' }).remove.includes('update_script'));
 });
 
 test('DDNS 地址来源：network/web 只写各自的键，其他来源整组不动', () => {
@@ -110,12 +120,13 @@ test('DDNS 读取：地址来源与高级选项映射到表单', async () => {
 	assert.deepEqual([c.ipSource, c.forceUnit, c.https], ['network', 'hours', false], 'ip_source 缺省按 network');
 });
 
-test('DDNS 即时操作：helper 参数固定，非零退出抛错；未安装返回 null', async () => {
+test('DDNS 即时操作：单实例经 sight.ddns service_action 执行，失败抛错；未安装返回 null', async () => {
 	const calls = [];
-	const d = createDdns({ call: async (...a) => { calls.push(a); return { code: 1, stderr: 'boom' }; } }, {});
-	await assert.rejects(d.run('home', 'start'), /boom/);
-	assert.deepEqual(calls[0], ['file', 'exec', { command: '/usr/lib/ddns/dynamic_dns_lucihelper.sh', params: ['-S', 'home', '--', 'start'] }]);
+	const d = createDdns({ call: async (...a) => { calls.push(a); return { result: false, code: 1 }; } }, {});
+	await assert.rejects(d.run('home', 'start'), /exit 1/);
+	assert.deepEqual(calls[0], ['sight.ddns', 'service_action', { service_name: 'home', action: 'start' }]);
 	await assert.rejects(d.run('home', 'rm'), /Unknown action/);
+	await assert.rejects(d.toggleService(true), /Could not update/);
 	assert.equal(await createDdns({ call: async () => { throw notFound; } }, {}).load(), null);
 });
 
@@ -128,6 +139,8 @@ test('DDNS 状态归纳与服务商凭据需求', async () => {
 	assert.equal(entryState({ enabled: true, status: {} }, true), 'waiting');
 	const d = createDdns({ call: async () => ({ data: JSON.stringify({ ipv4: { url: 'http://x/?domains=[DOMAIN]&token=[PASSWORD]' } }) }) }, {});
 	assert.deepEqual(await d.providerInfo('duckdns.org'), { username: false, password: true, ipv6: false });
+	const hybrid = createDdns({ call: async () => ({ data: JSON.stringify({ ipv4: { url: 'http://x/?token=[PASSWORD]' }, ipv6: { script: '/usr/lib/ddns/update_x.sh' } }) }) }, {});
+	assert.deepEqual(await hybrid.providerInfo('hybrid'), { username: true, password: true, ipv6: true });
 	assert.deepEqual(await createDdns({ call: async () => { throw new Error('x'); } }, {}).providerInfo('a'), { username: true, password: true, ipv6: true });
 	assert.deepEqual(await d.providerInfo('custom'), { username: true, password: true, ipv6: true });
 });

@@ -104,8 +104,7 @@
 	async function closeNode() { if (!await requestLeave()) return; editing = null; }
 	async function saveNode(plan) {
 		const id = editing.id;
-		const ok = await write(() => svc.saveNode(id, plan, data), id ? t('Node %s saved.', plan.values.label) : t('Node %s added.', plan.values.label));
-		if (ok && alive) editing = null;
+		await write(() => svc.saveNode(id, plan, data), id ? t('Node %s saved.', plan.values.label) : t('Node %s added.', plan.values.label), { onDone: () => { editing = null; } });
 	}
 
 	/* --- 自动选最快（URLTest） --- */
@@ -113,8 +112,7 @@
 	async function openUrltest() { if (locked || !await requestLeave()) return; urltesting = true; }
 	async function closeUrltest() { if (!await requestLeave()) return; urltesting = false; }
 	async function saveUrltest(form) {
-		const ok = await write(() => svc.useUrltest(form, data.nodes), t('Auto-select enabled for %s.', nodesText(form.nodes.length)));
-		if (ok && alive) urltesting = false;
+		await write(() => svc.useUrltest(form, data.nodes), t('Auto-select enabled for %s.', nodesText(form.nodes.length)), { onDone: () => { urltesting = false; } });
 	}
 
 	/* --- 导入 --- */
@@ -122,8 +120,7 @@
 	async function openImport() { if (locked || !await requestLeave()) return; importing = true; }
 	async function closeImport() { if (!await requestLeave()) return; importing = false; }
 	async function doImport(nodes) {
-		const ok = await write(() => svc.importNodes(nodes, data), t('Imported %s.', nodesText(nodes.length)));
-		if (ok && alive) importing = false;
+		await write(() => svc.importNodes(nodes, data), t('Imported %s.', nodesText(nodes.length)), { onDone: () => { importing = false; } });
 	}
 
 	/* --- 删除单个 / 批量清理失效 --- */
@@ -131,25 +128,23 @@
 	async function removeNode() {
 		const n = removing;
 		if (!n) return;
-		await write(() => svc.removeNodes([n.id], data));
-		if (alive) {
+		await write(() => svc.removeNodes([n.id], data), null, { onDone: () => {
 			const next = { ...latency };
 			delete next[n.id];
 			latency = next;
 			removing = null;
-		}
+		} });
 	}
 	let cleaningFailed = $state(false);
 	async function cleanFailed() {
 		if (!failedRemovable.length) { cleaningFailed = false; return; }
 		const ids = [...failedRemovable];
-		const ok = await write(() => svc.removeNodes(ids, data), t('Deleted %s.', nodesText(ids.length)));
-		if (ok && alive) {
+		await write(() => svc.removeNodes(ids, data), t('Deleted %s.', nodesText(ids.length)), { onDone: () => {
 			const next = { ...latency };
 			for (const id of ids) delete next[id];
 			latency = next;
 			cleaningFailed = false;
-		}
+		} });
 	}
 </script>
 
@@ -182,7 +177,7 @@
 	{#if failedKept}<p>{failedKept === 1 ? t('1 node is in use (main node, UDP node or a custom routing outbound) and will be kept.') : t('%d nodes are in use (main node, UDP node or a custom routing outbound) and will be kept.', failedKept)}</p>{/if}
 </Dialog>
 
-<Card icon="proxy" flush>
+<Card flush>
 	<div class="nodes-toolbar">
 		<Toolbar label={t('Node tools')} count={t('%d of %d nodes', rows.length, data.nodes.length)}>
 			{#snippet search()}<Input type="search" size="compact" bind:value={query} placeholder={t('Name, address or protocol')} aria-label={t('Search nodes')} />{/snippet}
@@ -309,8 +304,8 @@
 </Drawer>
 
 <style>
-	.nodes-toolbar :global(.fields) { flex: 1 1 16rem; }
-	.nodes-toolbar :global(.search) { flex: 1 1 10.5rem; max-width: 14.5rem; }
+	.nodes-toolbar :global(.fields) { flex: 1 1 auto; }
+	.nodes-toolbar :global(.search) { flex: 1 1 12rem; max-width: 18rem; }
 	.sub-bar {
 		display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); flex-wrap: wrap;
 		padding: var(--sp-2) var(--sp-5); background: var(--surface-muted); border-bottom: 1px solid var(--border-subtle);
@@ -336,12 +331,12 @@
 	.proto {
 		flex-shrink: 0; padding: .0625rem .375rem; border-radius: var(--radius-sm);
 		background: var(--surface-subtle); border: 1px solid var(--border-subtle);
-		font-family: var(--font-family-monospace); font-size: .6875rem; font-weight: var(--fw-semibold); color: var(--default);
+		font-family: var(--font-family-monospace); font-size: var(--fs-xs); font-weight: var(--fw-semibold); color: var(--default);
 	}
 	.addr { font-family: var(--font-family-monospace); font-size: var(--fs-xs); color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 	.src { font-size: var(--fs-xs); color: var(--text-muted); }
 	.node-foot {
-		margin-top: auto; display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2);
+		margin-top: auto; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--sp-2);
 		padding: var(--sp-2) var(--sp-4); border-top: 1px solid var(--border-subtle);
 	}
 	.foot-left, .foot-ops { display: flex; align-items: center; gap: var(--sp-1); }

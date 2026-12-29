@@ -1,9 +1,15 @@
 #!/bin/sh
-# 由 sight.homeproxy 的 core_start 在后台启动：检查或更新 sing-box，结果写回 /tmp/sight-homeproxy/core.json
+# 由 sight.homeproxy 的 core_start 在后台启动：检查或更新 sing-box，结果写回 /var/run/sight-homeproxy/core.json
 # 参数：动作（check | upgrade） 开始时间（Unix 秒）
-DIR=/tmp/sight-homeproxy
+DIR=/var/run/sight-homeproxy
 action="$1" started="$2"
 case "$started" in ''|*[!0-9]*) started=0 ;; esac
+
+[ -d "$DIR" ] && [ ! -L "$DIR" ] || exit 1
+if command -v flock >/dev/null 2>&1; then
+	exec 9>"$DIR/core.run.lock"
+	flock -n 9 || exit 0
+fi
 
 # 结果文件是手工拼的 JSON：写进去的值只保留版本号允许的字符，避免 apk 输出里的引号破坏文件
 clean() {
@@ -30,8 +36,8 @@ case "$action" in
 		# 刷新索引；个别软件源失败（如插件源暂时访问不到）不算检查失败，只要能算出结果
 		apk update
 		update_rc=$?
-		# 有新版时模拟升级会输出 "Upgrading sing-box (旧 -> 新)"
-		simulate="$(apk upgrade --simulate --network=no sing-box 2>/dev/null)"
+		# 有新版时模拟升级会输出 "Upgrading sing-box (旧 -> 新)"；个别源离线时允许基于已刷新源继续计算
+		simulate="$(apk upgrade --simulate --network=no --force-missing-repositories sing-box 2>/dev/null)"
 		simulate_rc=$?
 		latest="$(clean "$(printf '%s\n' "$simulate" | sed -n 's/.*Upgrading sing-box (.* -> \([^)]*\)).*/\1/p' | head -n 1)")"
 		# 模拟升级失败就无法判断有没有新版；索引没刷新成功（update_code 非 0）只作提示
@@ -42,7 +48,7 @@ case "$action" in
 		# 代理在运行时，装好新版后重启，让新版本生效；重启失败（新版与配置不兼容等）单独记录：新版已装上，不算更新失败
 		was_running=0
 		client_running && was_running=1
-		apk upgrade -U sing-box
+		apk upgrade -U --force-missing-repositories sing-box
 		rc=$?
 		now="$(installed)"
 		restarted=false restart_failed=false

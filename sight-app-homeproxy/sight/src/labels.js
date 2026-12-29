@@ -51,13 +51,15 @@ export const latencyText = l => l === undefined ? '-' : typeof l === 'number' ? 
 export const siteLabel = s => ({ google: 'Google', baidu: t('Baidu') }[s]);
 export const logLabel = l => l === 'homeproxy' ? t('Service') : 'sing-box';
 export const logLevelLabel = l => ({ error: t('Errors only'), warn: t('Warnings (default)'), info: t('Info'), debug: t('Debug') }[l] || l);
-export const featureLabel = f => ({ with_quic: 'QUIC', with_utls: 'uTLS', with_wireguard: 'WireGuard', hp_has_tproxy: 'TProxy', hp_has_tun: 'TUN' }[f]);
+export const featureLabel = f => ({ with_quic: 'QUIC', with_utls: 'uTLS', with_wireguard: 'WireGuard', hp_has_tproxy: 'TProxy', hp_has_tun: 'TUN', hp_has_ip_full: 'ip-full', hp_has_dnsmasq_nftset: 'dnsmasq nftset' }[f]);
 export const featureHint = (f, ok) => ok ? {
 	with_quic: t('Needed by Hysteria2 and TUIC nodes.'), with_utls: t('Needed by VLESS Reality nodes and TLS fingerprints.'), with_wireguard: t('Needed by WireGuard nodes.'),
 	hp_has_tproxy: t('Kernel support for sending UDP traffic through the proxy.'), hp_has_tun: t('Kernel support for TUN mode.'),
+	hp_has_ip_full: t('Required to create and route TUN interfaces.'), hp_has_dnsmasq_nftset: t('Required by GFWList and custom proxy domains.'),
 }[f] : {
 	with_quic: t('Hysteria2 and TUIC nodes cannot be used. Install a sing-box build with QUIC support.'), with_utls: t('VLESS Reality nodes and TLS fingerprints cannot be used. Install a sing-box build with uTLS support.'),
 	with_wireguard: t('WireGuard nodes cannot be used. Install a sing-box build with WireGuard support.'), hp_has_tproxy: t('UDP traffic cannot go through the proxy. Install kmod-nft-tproxy.'), hp_has_tun: t('TUN mode cannot be used. Install kmod-tun.'),
+	hp_has_ip_full: t('TUN mode requires ip-full.'), hp_has_dnsmasq_nftset: t('GFWList requires dnsmasq-full with nftset support.'),
 }[f];
 export function durationText(sec) {
 	const { days, hours, minutes } = durationParts(sec);

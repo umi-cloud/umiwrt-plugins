@@ -38,12 +38,16 @@
 	}
 
 	/* 代理开着但 sing-box 没在运行：从服务日志与系统日志里找原因；找不到时只保留状态栏提示 */
-	let diagnosis = $state(null);
-	$effect(() => { if (data.enabled && data.running === false) loadDiagnosis(); else diagnosis = null; });
+	let diagnosis = $state(null), diagVersion = 0;
+	$effect(() => {
+		if (data.enabled && data.running === false) loadDiagnosis();
+		else { diagVersion++; diagnosis = null; }
+	});
 	async function loadDiagnosis() {
+		const req = ++diagVersion;
 		let d = null;
 		try { d = await svc.readDiagnosis(); } catch { /* 诊断只是辅助信息 */ }
-		if (alive) diagnosis = d;
+		if (alive && req === diagVersion) diagnosis = d;
 	}
 
 	const missing = $derived(data.enabled ? resources.missing(data.mode) : []);
@@ -78,7 +82,7 @@
 				{/each}
 			</div>
 			<span class="sep" aria-hidden="true"></span>
-			<Switch checked={data.enabled} disabled={locked || (!isCustom && !data.enabled && !data.nodes.length)} aria-label={t('Proxy')} onchange={toggle} />
+			<Switch checked={data.enabled} disabled={locked || (!isCustom && !data.enabled && !data.nodes.length)} title={!isCustom && !data.enabled && !data.nodes.length ? t('Add a node before turning on the proxy') : undefined} aria-label={t('Proxy')} onchange={toggle} />
 		</div>
 	</div>
 </Card>

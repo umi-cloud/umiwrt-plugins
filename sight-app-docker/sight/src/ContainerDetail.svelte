@@ -18,9 +18,22 @@
 	let policy = $state('');
 	let policyResult = $state(null);
 	let saving = $state(false);
+	let showSecrets = $state(false);
 	let alive = true;
 	onDestroy(() => { alive = false; });
 	useEditor(() => ({ dirty: !!config && policy !== config.restart, busy: saving }));
+
+	const SENSITIVE_ENV = /(PASS(WORD|WD)?|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH|CREDENTIAL|DSN|CONN(ECTION)?_?STR)/i;
+	function formatEnv(entry) {
+		const eq = entry.indexOf('=');
+		if (eq <= 0 || showSecrets) return entry;
+		const key = entry.slice(0, eq);
+		return SENSITIVE_ENV.test(key) && entry.length > eq + 1 ? `${key}=••••••••` : entry;
+	}
+	const hasSensitiveEnv = $derived((config?.env || []).some(e => {
+		const eq = e.indexOf('=');
+		return eq > 0 && e.length > eq + 1 && SENSITIVE_ENV.test(e.slice(0, eq));
+	}));
 
 	const running = $derived(container.state === 'running');
 	const busyAll = $derived(locked || saving);
@@ -87,7 +100,7 @@
 			{/if}
 			{#if !container.project}
 				<Button disabled={busyAll} onclick={onedit} data-action="edit">{t('Edit')}</Button>
-				<Button variant={updateAvailable ? 'primary' : undefined} disabled={busyAll || !canUpdate(config?.imageRef)} title={config && !canUpdate(config.imageRef) ? t('Created from an image ID') : undefined} onclick={() => onrequest('update')} data-action="update">{t('Update')}</Button>
+				<Button variant={running && updateAvailable ? 'primary' : undefined} disabled={busyAll || !canUpdate(config?.imageRef)} title={config && !canUpdate(config.imageRef) ? t('Created from an image ID') : undefined} onclick={() => onrequest('update')} data-action="update">{t('Update')}</Button>
 			{/if}
 			<Button variant="danger" disabled={busyAll} onclick={() => onrequest('remove')}>{t('Delete')}</Button>
 		</span>
@@ -110,7 +123,12 @@
 		<DescriptionList items={items} />
 		{#if config?.env?.length}
 			<Disclosure title={t('Environment variables (%d)', config.env.length)}>
-				<ul class="env" data-env>{#each config.env as e}<li class="mono">{e}</li>{/each}</ul>
+				<div class="env-wrap">
+					{#if hasSensitiveEnv}
+						<div><Button size="compact" variant="ghost" onclick={() => showSecrets = !showSecrets} data-action="toggle-env-secrets">{showSecrets ? t('Hide sensitive values') : t('Show sensitive values')}</Button></div>
+					{/if}
+					<ul class="env" data-env>{#each config.env as e}<li class="mono">{formatEnv(e)}</li>{/each}</ul>
+				</div>
 			</Disclosure>
 		{/if}
 	</FormSection>
@@ -158,6 +176,7 @@
 	.detail-actions, .badges { display: flex; gap: var(--sp-2); flex-wrap: wrap; }
 	.mounts { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: var(--sp-2); font-size: var(--fs-sm); overflow-wrap: anywhere; }
 	.links { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+	.env-wrap { display: flex; flex-direction: column; gap: var(--sp-2); }
 	.env { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: var(--sp-1); overflow-wrap: anywhere; }
 	.muted { margin: 0; color: var(--text-muted); font-size: var(--fs-sm); }
 	.mono { font-family: var(--font-family-monospace); font-size: var(--fs-xs); }

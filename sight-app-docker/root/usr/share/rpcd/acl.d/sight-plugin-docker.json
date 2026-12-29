@@ -32,12 +32,17 @@
 				"sight.docker.volume": [
 					"list"
 				],
+				"network.interface": [
+					"dump"
+				],
 				"sight.storage": [
 					"list"
 				]
 			},
 			"uci": [
-				"dockerd"
+				"dhcp",
+				"dockerd",
+				"system"
 			]
 		},
 		"write": {
@@ -73,6 +78,9 @@
 					"create",
 					"prune",
 					"remove"
+				],
+				"sight": [
+					"setInitAction"
 				],
 				"sight.storage": [
 					"mount"

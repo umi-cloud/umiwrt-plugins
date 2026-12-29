@@ -6,7 +6,7 @@ UmiWrt 自维护的应用 feed。每个目录是一个 OpenWrt 包，连同它�
 |------|------|------------|
 | `sight-app-homeproxy/` | HomeProxy 后端（sing-box 客户端）与 Sight 页面，不含 LuCI 界面，不依赖 luci-base | [immortalwrt/homeproxy](https://github.com/immortalwrt/homeproxy) `master` `fadaa67` |
 | `sight-app-ddns/` | DDNS 的 Sight 页面、权限与状态接口 `sight.ddns`（移植自 luci-app-ddns，Apache-2.0）；服务由 `ddns-scripts` 提供 | 页面原创；`sight.ddns` 取自 luci-app-ddns |
-| `sight-app-docker/` | Docker 的 Sight 页面、权限与引擎接口 `docker.*`（移植自 luci-app-dockerman 的 rpcd 后端，Apache-2.0），以及本包新增的 `sight.docker`：日志（可按时间增量读取）、全部运行中容器的资源采样（`usage`）、经 dockerd 搜索 Docker Hub（`search`，限时 10 秒）、日志占用（`logs_usage`）、数据目录所在文件系统（`root_status`）、后台任务（`pull_start` 下载镜像、`recreate_start` 更新/编辑时重建容器并在失败时恢复原容器、`update_start` 批量更新或批量按新配置重建（如补日志上限）、`migrate_start` 换数据目录后按配置迁移网络/卷/容器/Compose 项目、`check_start` 向仓库查询镜像摘要检查更新（不下载，结果由 `check_list` 读取）、`compose_start` Compose 项目启停与更新，`task_status` 查询）、Compose 项目文件（`compose_list`/`compose_read`/`compose_write`，存 `/etc/sight-docker/compose/`）、一次性容器终端（`terminal_start`/`terminal_status`/`terminal_stop`，ttyd 只监听 LAN 侧地址）；装包时预置国内镜像加速（只做一次）。引擎由 `dockerd` 提供，终端依赖 `ttyd` 与 `docker`（CLI），Compose 依赖 `docker-compose`；与 luci-app-dockerman 互斥 | 页面原创；`docker.*` 取自 luci-app-dockerman |
+| `sight-app-docker/` | Docker 的 Sight 页面、权限与引擎接口 `sight.docker.*`（移植自 luci-app-dockerman 的 rpcd 后端，Apache-2.0），以及本包新增的 `sight.docker`：日志（可按时间增量读取）、全部运行中容器的资源采样（`usage`）、经 dockerd 搜索 Docker Hub（`search`，限时 10 秒）、日志占用（`logs_usage`）、数据目录所在文件系统（`root_status`）、后台任务（`pull_start` 下载镜像、`recreate_start` 更新/编辑时重建容器并在失败时恢复原容器、`update_start` 批量更新或批量按新配置重建（如补日志上限）、`migrate_start` 换数据目录后按配置迁移网络/卷/容器/Compose 项目、`check_start` 向仓库查询镜像摘要检查更新（不下载，结果由 `check_list` 读取）、`compose_start` Compose 项目启停与更新，`task_status` 查询）、Compose 项目文件（`compose_list`/`compose_read`/`compose_write`，存 `/etc/sight-docker/compose/`）、一次性容器终端（`terminal_start`/`terminal_status`/`terminal_stop`，ttyd 只监听 LAN 侧地址）；装包时预置国内镜像加速（只做一次）。引擎由 `dockerd` 提供，终端依赖 `ttyd` 与 `docker`（CLI），Compose 依赖 `docker-compose`；与 luci-app-dockerman 互斥 | 页面原创；`sight.docker.*` 取自 luci-app-dockerman |
 | `sight-app-ttyd/` | 路由器终端：按需启动一次性的 ttyd 会话（只监听 LAN 侧地址、一次性路径、只接受一个连接），以 root 登录；接口 `sight.ttyd` | 无（本仓库原创，会话机制同 sight-app-docker 的容器终端） |
 | `sight-app-adblock-fast/` | 广告过滤：开关与限时暂停、拦截列表（含自加列表与内存估算）、域名检查、自定义拦截/放行域名、强制使用路由器 DNS、定时更新；服务由 `adblock-fast` 提供（状态读 procd 服务数据），检查与暂停为本包的 `sight.adblock-fast`；安装时一次性把自带的未开启预置列表换成 anti-AD（预先勾选）与 217heidai adblockfilters Lite | 无（本仓库原创） |
 | `sing-box/` | `sing-box` 核心运行包（`aarch64_cortex-a53`，SagerNet 官方 `linux-arm64-musl` 静态预编译二进制 + OpenWrt 配置与 init 脚本），供应用市场随 HomeProxy 在线安装或一键升级 | [SagerNet/sing-box](https://github.com/SagerNet/sing-box) `v1.14.12` |
@@ -53,7 +53,7 @@ sight-app-<id>/
 打包约定：
 
 - 不依赖 LuCI（`luci-base`、`luci-app-*`）。需要的 LuCI 后端移植进本包，保留原版权与许可声明，`PKG_LICENSE` 列出全部许可证；`LICENSE` 放在包目录。
-- rpcd 对象一律叫 `sight.<id>`（子对象 `sight.<id>.<x>`），失败用 ubus 状态码，公共辅助从宿主的 `sight.rpc` 引用，约定见 sight-ui 的 `docs/rpc.md`；启动项操作调宿主的 `sight.setInitAction`，包里用 `EXTRA_DEPENDS:=sight-ui (>=0.5.0)` 约束宿主版本。
+- rpcd 对象一律叫 `sight.<id>`（子对象 `sight.<id>.<x>`），失败用 ubus 状态码，公共辅助从宿主的 `sight.rpc` 引用，约定见 sight-ui 的 `docs/rpc.md`；启动项操作调宿主的 `sight.setInitAction`，包里用 `EXTRA_DEPENDS:=sight-ui (>=0.15.0)` 约束宿主版本。
 - 与提供同名 rpcd 对象的 LuCI 包用 `CONFLICTS` 互斥，不写 `PROVIDES luci-app-*`（会连带选中 LuCI 翻译包）。
 - `postinst`、`postrm` 都重载 rpcd，装卸后接口与权限即时生效或撤下。
 - 不移植把参数直接拼进 shell 的方法；需要执行命令时用参数数组。

@@ -44,7 +44,8 @@ export function createSchedule(client) {
 		/** 读最新内容再改，避免覆盖其他程序刚写入的任务 */
 		async save(s) {
 			await client.call('file', 'write', { path: CRONTAB, data: buildSchedule(await read(), s), mode: 0o600 });
-			await client.call('sight', 'setInitAction', { name: 'cron', action: 'restart' });
+			const r = await client.call('sight', 'setInitAction', { name: 'cron', action: 'restart' });
+			if (r?.error || r?.result === false) throw new Error(r?.error || 'Could not restart cron');
 		},
 	};
 }

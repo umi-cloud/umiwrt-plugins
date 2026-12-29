@@ -1,7 +1,7 @@
 #!/usr/bin/ucode
 'use strict';
 /*
- * 由 sight.docker 的 pull_start / recreate_start / update_start / check_start / compose_start 在后台启动，执行 /tmp/sight-docker/task.json 里
+ * 由 sight.docker 的 pull_start / recreate_start / update_start / check_start / compose_start 在后台启动，执行 /var/run/sight-docker/task.json 里
  * 已校验的任务，把步骤、进度与错误写回同一文件；标准输出即任务日志（task.log），页面经 task_status 轮询。
  * 不接受命令行参数；外部命令一律以参数数组执行，不经过 shell。
  *   pull      下载镜像（POST /images/create 的逐行进度汇总）
@@ -18,7 +18,7 @@ import { readfile, writefile, rename, access, unlink, rmdir, lsdir, stdout } fro
 import { cursor } from 'uci';
 import * as api from 'sight.docker_api';
 
-const DIR = '/tmp/sight-docker';
+const DIR = '/var/run/sight-docker';
 const TASK = DIR + '/task.json';
 const COMPOSE_DIR = '/etc/sight-docker/compose';
 const COMPOSE = '/usr/bin/docker-compose';
@@ -122,7 +122,8 @@ function inspect(id) {
 /* 新建容器：新建时只带主网络（旧版 API 不接受多个），其余网络建好后再连接。返回 { id } 或 { id?, error }（连接失败时容器已建） */
 function create_container(name, body) {
 	const endpoints = body.NetworkingConfig?.EndpointsConfig || {};
-	const primary = body.HostConfig?.NetworkMode || 'bridge';
+	const mode = body.HostConfig?.NetworkMode;
+	const primary = (!mode || mode == 'default') ? 'bridge' : mode;
 	const first = {}, extra = {};
 	for (let net, cfg in endpoints) {
 		if (net == primary) first[net] = cfg;
@@ -132,7 +133,9 @@ function create_container(name, body) {
 	const c = api.request('POST', '/containers/create', { query: { name: name }, body: body });
 	if (c.code >= 300 || !c.body?.Id) return { error: api.reason(c) };
 	for (let net, cfg in extra) {
-		const r = api.request('POST', `/networks/${net}/connect`, { body: { Container: c.body.Id, EndpointConfig: cfg || {} } });
+		if (type(net) != 'string' || !match(net, /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/) || index(net, '..') >= 0)
+			return { id: c.body.Id, error: 'Invalid network name' };
+		const r = api.request('POST', `/networks/${api.urlencode(net)}/connect`, { body: { Container: c.body.Id, EndpointConfig: cfg || {} } });
 		if (r.code >= 300) return { id: c.body.Id, error: api.reason(r) };
 	}
 	return { id: c.body.Id };
@@ -231,7 +234,8 @@ function recreate(item, stage) {
 		if (r.code >= 300 && r.code != 304) return rollback(api.reason(r));
 		sleep(SETTLE);
 		const now = inspect(created);
-		if (!now?.State?.Running)
+		/* unless-stopped/always 崩溃重启循环时 Running 仍可能为 true，同时校验 Restarting 与 RestartCount */
+		if (!now?.State?.Running || now?.State?.Restarting || (now?.RestartCount || 0) > 0)
 			return rollback('The new container stopped right after starting (exit code %d)', [now?.State?.ExitCode ?? -1]);
 		stage('start', 'done');
 	}
@@ -425,7 +429,11 @@ function run_migrate() {
 		}
 		log(`Creating ${c.name}`);
 		const r = create_container(c.name, c.body);
-		if (r.error) { problem('container', c.name, r.error); continue; }
+		if (r.error) {
+			if (r.id) api.request('DELETE', `/containers/${r.id}`, { query: { force: true } });
+			problem('container', c.name, r.error);
+			continue;
+		}
 		if (c.running) {
 			const s = api.request('POST', `/containers/${r.id}/start`);
 			if (s.code >= 300 && s.code != 304) problem('container', c.name, api.reason(s));

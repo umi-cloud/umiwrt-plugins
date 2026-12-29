@@ -4,7 +4,7 @@
  * Copyright (C) 2023 ImmortalWrt.org
  */
 
-import { mkstemp } from 'fs';
+import { access, mkstemp } from 'fs';
 
 /* Global variables start */
 export const HP_DIR = '/etc/homeproxy';
@@ -69,7 +69,7 @@ export function executeCommand(...args) {
 	outfd.seek(0);
 	errfd.seek(0);
 
-	const stdout = outfd.read(1024 * 512) ?? '';
+	const stdout = outfd.read(1024 * 1024) ?? '';
 	const stderr = errfd.read(1024 * 512) ?? '';
 
 	outfd.close();
@@ -101,14 +101,22 @@ export function getTime(epoch) {
 };
 
 export function wGET(url, ua) {
-	if (!url || type(url) !== 'string')
+	if (!url || type(url) !== 'string' || !match(url, /^https?:\/\/[^\s]+$/i))
 		return null;
 
 	if (!ua)
 		ua = 'Wget/1.21 (HomeProxy, like v2rayN)';
 
-	const output = executeCommand(`/usr/bin/wget -qO- --user-agent ${shellQuote(ua)} --timeout=10 ${shellQuote(url)}`) || {};
-	return trim(output.stdout);
+	let cmd;
+	if (access('/usr/bin/wget', 'x'))
+		cmd = `/usr/bin/wget -qO- --tries=2 --max-redirect=5 --user-agent ${shellQuote(ua)} --timeout=10 -- ${shellQuote(url)}`;
+	else if (access('/bin/uclient-fetch', 'x'))
+		cmd = `/bin/uclient-fetch -qO- -T 10 -U ${shellQuote(ua)} -- ${shellQuote(url)}`;
+	else
+		return null;
+
+	const output = executeCommand(cmd) || {};
+	return output.exitcode === 0 ? trim(output.stdout) : null;
 };
 /* Utilities end */
 

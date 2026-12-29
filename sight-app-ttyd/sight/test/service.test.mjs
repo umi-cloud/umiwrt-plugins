@@ -4,17 +4,22 @@ import { createTerminal, terminalUrl, explain } from '../src/service.js';
 
 const status = s => Object.assign(new Error('status ' + s), { kind: 'status', status: s });
 
-test('终端地址：主机名与协议随浏览器访问方式，IPv6 加方括号', () => {
-	const session = { port: 7790, path: '/abcd/', tls: false };
-	assert.equal(terminalUrl({ hostname: '192.168.1.1' }, session), 'http://192.168.1.1:7790/abcd/');
-	assert.equal(terminalUrl({ hostname: 'fd00::1' }, { ...session, tls: true }), 'https://[fd00::1]:7790/abcd/');
+test('终端地址：主机名与协议随浏览器访问方式，IPv6 加方括号并保留令牌参数', () => {
+	const session = { port: 7790, path: '/0123456789abcdef/?arg=deadbeef', tls: false };
+	assert.equal(terminalUrl({ hostname: '192.168.1.1' }, session), 'http://192.168.1.1:7790/0123456789abcdef/?arg=deadbeef');
+	assert.equal(terminalUrl({ hostname: 'fd00::1' }, { ...session, tls: true }), 'https://[fd00::1]:7790/0123456789abcdef/?arg=deadbeef');
 });
 
-test('状态码译成说明：非 LAN、缺证书或 ttyd、会话不存在', () => {
+test('状态码译成说明：非 LAN、缺证书或 ttyd、会话不存在、启动失败，并保留 kind 与 status', () => {
 	assert.match(explain(status(6)).message, /LAN address/);
+	assert.match(explain(status(5), true).message, /ttyd is not installed/);
 	assert.match(explain(status(8), true).message, /certificate/);
 	assert.match(explain(status(8), false).message, /ttyd is not installed/);
-	assert.match(explain(status(4)).message, /no longer exists/);
+	assert.match(explain(status(9)).message, /Too many sessions/);
+	const gone = explain(status(4));
+	assert.match(gone.message, /no longer exists/);
+	assert.equal(gone.kind, 'status');
+	assert.equal(gone.status, 4);
 	const other = new Error('x');
 	assert.equal(explain(other), other);
 });

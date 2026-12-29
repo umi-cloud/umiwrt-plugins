@@ -58,6 +58,7 @@
 
 	async function submitNetwork(e) {
 		e.preventDefault();
+		if (disabled) return;
 		errors = validateNetwork(netForm, netList.map(n => n.name)).map(x => ({ text: t(x.message), field: `network-${x.field}` }));
 		if (errors.length) { await tick(); summary?.focus(); return; }
 		const form = $state.snapshot(netForm);
@@ -69,6 +70,7 @@
 	const VOLUME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/;
 	async function submitVolume(e) {
 		e.preventDefault();
+		if (disabled) return;
 		const name = volName.trim();
 		errors = name && !VOLUME_RE.test(name) ? [{ text: t('Names use letters, digits, dots, dashes and underscores, at least 2 characters'), field: 'volume-name' }]
 			: name && volList.some(v => v.name === name) ? [{ text: t('A volume with this name already exists'), field: 'volume-name' }] : [];
@@ -99,8 +101,8 @@
 	<Button size="compact" disabled={disabled || row.containers.length > 0} title={row.containers.length ? t('Used by containers') : undefined} onclick={() => confirm = { kind: 'volume', item: row }}>{t('Delete')}</Button>
 {/snippet}
 
-<Dialog open={!!confirm} tone="danger" busy={!!busy} title={confirm ? TITLES[confirm.kind](confirm) : ''} confirmLabel={t('Delete')} cancelLabel={t('Cancel')}
-	{onconfirm} onclose={() => { if (!busy) confirm = null; }}>
+<Dialog open={!!confirm} tone="danger" busy={disabled} title={confirm ? TITLES[confirm.kind](confirm) : ''} confirmLabel={t('Delete')} cancelLabel={t('Cancel')}
+	{onconfirm} onclose={() => { if (!disabled) confirm = null; }}>
 	{#if confirm?.kind === 'network'}{t('Containers can no longer be connected to this network.')}
 	{:else if confirm?.kind === 'volume'}{t('The data in this volume is deleted and cannot be recovered.')}
 	{:else if confirm?.kind === 'prune'}<span data-prune-volumes>{t('Every volume that no container uses is deleted with its data, including named volumes of stopped Compose projects. This cannot be undone.')}</span>{/if}
@@ -108,7 +110,7 @@
 
 <div class="stack">
 	{#if notice}<Feedback tone={notice.tone} message={notice.text} />{/if}
-	<Card icon="globe" flush>
+	<Card flush>
 		<Toolbar label={t('Networks')} count={t('%d networks', netList.length)} live={false}>
 			{#snippet actions()}<Button variant="primary" size="compact" disabled={disabled} onclick={() => openDrawer('network')} data-action="network-new">{t('New network')}</Button>{/snippet}
 		</Toolbar>
@@ -118,7 +120,7 @@
 				cellContent={netContent} actions={netActions} actionsLabel={t('Actions')} empty={t('No networks')} />
 		{/if}
 	</Card>
-	<Card icon="storage" flush>
+	<Card flush>
 		<Toolbar label={t('Volumes')} count={t('%d unused', unusedVolumes.length)} live={false}>
 			{#snippet actions()}
 				<Button size="compact" disabled={disabled || !unusedVolumes.length} onclick={() => confirm = { kind: 'prune' }} data-action="prune-volumes">{busy === 'prune' ? t('Removing…') : t('Remove unused')}</Button>
@@ -127,7 +129,7 @@
 		</Toolbar>
 		{#if volumes?.error}<Feedback tone="error" message={t('Volumes could not be read: %s', volumes.error)} onretry={onreload} inset />
 		{:else}
-			<Table headers={[t('Volume'), t('Size'), t('Used by'), t('Created')]} rows={volList} cells={volCells} rowKey={v => v.name} rowAttrs={v => ({ 'data-volume': v.name })}
+			<Table headers={[t('Volume'), t('Size'), t('Used by'), t('Created')]} rate={[1]} rows={volList} cells={volCells} rowKey={v => v.name} rowAttrs={v => ({ 'data-volume': v.name })}
 				cellContent={volContent} actions={volActions} actionsLabel={t('Actions')} empty={t('No volumes. Containers store data in volumes or in folders shared from the device.')} />
 		{/if}
 	</Card>
@@ -138,41 +140,41 @@
 		<form class="form" onsubmit={submitNetwork} aria-label={t('New network')} data-network-form>
 			<ErrorSummary {errors} bind:this={summary} />
 			<Field id="network-name" label={t('Name')} help={t('Containers on the same network reach each other by container name.')} error={fieldError('network-name')}>
-				<Input id="network-name" bind:value={netForm.name} disabled={!!busy} spellcheck="false" autocomplete="off" aria-describedby="network-name-help" aria-invalid={!!fieldError('network-name')} />
+				<Input id="network-name" bind:value={netForm.name} disabled={disabled} spellcheck="false" autocomplete="off" aria-describedby="network-name-help" aria-invalid={!!fieldError('network-name')} />
 			</Field>
-			<RadioGroup name="network-driver" label={t('Type')} bind:value={netForm.driver} disabled={!!busy} onchange={pickDriver}
+			<RadioGroup name="network-driver" label={t('Type')} bind:value={netForm.driver} disabled={disabled} onchange={pickDriver}
 				options={[{ value: 'bridge', label: t('Private network for containers') }, { value: 'macvlan', label: t('Own addresses on the LAN (macvlan)') }]} />
 			{#if netForm.driver === 'macvlan'}
 				<div class="form" data-macvlan>
 					<Callout tone="warning" message={t('Each container gets its own address on the LAN, reachable by other devices like a separate computer. The router itself cannot reach these containers, so services on the router (such as DNS forwarding) cannot use them.')} />
 					{#if lan === null}<p class="muted">{t('The LAN interface could not be read. Fill in the details below.')}</p>{/if}
 					<Field id="network-parent" label={t('Router interface')} help={t('The LAN interface, usually br-lan.')} error={fieldError('network-parent')}>
-						<Input id="network-parent" bind:value={netForm.parent} disabled={!!busy} placeholder="br-lan" spellcheck="false" autocomplete="off" />
+						<Input id="network-parent" bind:value={netForm.parent} disabled={disabled} placeholder="br-lan" spellcheck="false" autocomplete="off" />
 					</Field>
 					<Field id="network-subnet" label={t('LAN subnet')} error={fieldError('network-subnet')}>
-						<Input id="network-subnet" bind:value={netForm.subnet} disabled={!!busy} placeholder="192.168.1.0/24" spellcheck="false" />
+						<Input id="network-subnet" bind:value={netForm.subnet} disabled={disabled} placeholder="192.168.1.0/24" spellcheck="false" />
 					</Field>
 					<Field id="network-gateway" label={t('Gateway (router address)')} error={fieldError('network-gateway')}>
-						<Input id="network-gateway" bind:value={netForm.gateway} disabled={!!busy} placeholder="192.168.1.1" spellcheck="false" />
+						<Input id="network-gateway" bind:value={netForm.gateway} disabled={disabled} placeholder="192.168.1.1" spellcheck="false" />
 					</Field>
 					<Field id="network-range" label={t('Addresses for containers')} help={t('Docker assigns addresses only from this range. Keep it outside the DHCP address pool so devices and containers never get the same address.')} error={fieldError('network-range')}>
-						<Input id="network-range" bind:value={netForm.range} disabled={!!busy} placeholder="192.168.1.64/27" spellcheck="false" aria-describedby="network-range-help" />
+						<Input id="network-range" bind:value={netForm.range} disabled={disabled} placeholder="192.168.1.64/27" spellcheck="false" aria-describedby="network-range-help" />
 					</Field>
 				</div>
 			{:else}
 				<Disclosure title={t('Advanced')} description={t('Subnet, gateway and internet access')}>
 					<div class="form">
 						<Field id="network-subnet" label={t('Subnet')} help={t('Leave empty to let Docker choose a free one.')} error={fieldError('network-subnet')}>
-							<Input id="network-subnet" bind:value={netForm.subnet} disabled={!!busy} placeholder="172.30.0.0/16" spellcheck="false" aria-describedby="network-subnet-help" />
+							<Input id="network-subnet" bind:value={netForm.subnet} disabled={disabled} placeholder="172.30.0.0/16" spellcheck="false" aria-describedby="network-subnet-help" />
 						</Field>
 						<Field id="network-gateway" label={t('Gateway')} error={fieldError('network-gateway')}>
-							<Input id="network-gateway" bind:value={netForm.gateway} disabled={!!busy} placeholder="172.30.0.1" spellcheck="false" />
+							<Input id="network-gateway" bind:value={netForm.gateway} disabled={disabled} placeholder="172.30.0.1" spellcheck="false" />
 						</Field>
-						<Checkbox bind:checked={netForm.internal} disabled={!!busy}>{t('No internet access: containers on this network only reach each other')}</Checkbox>
+						<Checkbox bind:checked={netForm.internal} disabled={disabled}>{t('No internet access: containers on this network only reach each other')}</Checkbox>
 					</div>
 				</Disclosure>
 			{/if}
-			<FormActions busy={!!busy} oncancel={closeDrawer} saveLabel={t('Create')} />
+			<FormActions busy={disabled} oncancel={closeDrawer} saveLabel={t('Create')} />
 		</form>
 	{/if}
 </Drawer>
@@ -182,9 +184,9 @@
 		<form class="form" onsubmit={submitVolume} aria-label={t('New volume')} data-volume-form>
 			<ErrorSummary {errors} bind:this={summary} />
 			<Field id="volume-name" label={t('Name')} help={t('Leave empty to let Docker choose one. Volumes are stored in the Docker data directory.')} error={fieldError('volume-name')}>
-				<Input id="volume-name" bind:value={volName} disabled={!!busy} spellcheck="false" autocomplete="off" aria-describedby="volume-name-help" />
+				<Input id="volume-name" bind:value={volName} disabled={disabled} spellcheck="false" autocomplete="off" aria-describedby="volume-name-help" />
 			</Field>
-			<FormActions busy={!!busy} oncancel={closeDrawer} saveLabel={t('Create')} />
+			<FormActions busy={disabled} oncancel={closeDrawer} saveLabel={t('Create')} />
 		</form>
 	{/if}
 </Drawer>

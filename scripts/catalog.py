@@ -13,12 +13,14 @@ for path in sorted(root.glob('sight-app-*/htdocs/sight-plugins/*/manifest.json')
 		sys.exit(f'{path}：package 与目录名不一致')
 	sdks.add(m['sdk'])
 	app = {k: m[k] for k in ('id', 'package', 'title', 'description', 'icon') if k in m}
-	zh_file = m.get('locales', {}).get('zh')
-	if zh_file:
-		zh = json.loads((path.parent / zh_file).read_text())
-		texts = {k: zh[m[k]] for k in ('title', 'description') if m.get(k) in zh}
+	locales = {}
+	for lang, locale_file in sorted((m.get('locales') or {}).items()):
+		data = json.loads((path.parent / locale_file).read_text())
+		texts = {k: data[m[k]] for k in ('title', 'description') if m.get(k) in data}
 		if texts:
-			app['locales'] = {'zh': texts}
+			locales[lang] = texts
+	if locales:
+		app['locales'] = locales
 	apps.append(app)
 
 if len(sdks) != 1:

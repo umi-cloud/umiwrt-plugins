@@ -19,7 +19,7 @@
 				"action": "Type"
 			},
 			"types": [
-				"config",
+				"adblock-fast",
 				"file_url"
 			]
 		}

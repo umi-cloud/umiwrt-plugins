@@ -6,7 +6,7 @@
  * 关闭代理即 main_node = 'nil'；自定义分流模式下主节点不生效，开关对应 routing.default_outbound。服务端不在页面范围内。
  */
 import { probe, readFile, isIPv4, isHostname, isMac, toList as list, ignoreNotFound } from '@sight/sdk/lib';
-import { OFF, SAME, URLTEST, CUSTOM, DEFAULT_MODE, PROXY_MODES, DEFAULT_PROXY_MODE, DEFAULT_AUTO_UPDATE_TIME, DEFAULT_DNS, DEFAULT_CHINA_DNS, DEFAULT_COMMON_PORTS, DEFAULT_LOG_LEVEL, LOGS, SITES, ACCESS, DEVICE_RULES, RESOURCES, DOMAIN_LISTS, LOG_LEVELS } from './constants.js';
+import { OFF, URLTEST, CUSTOM, DEFAULT_MODE, PROXY_MODES, DEFAULT_PROXY_MODE, DEFAULT_AUTO_UPDATE_TIME, DEFAULT_DNS, DEFAULT_CHINA_DNS, DEFAULT_COMMON_PORTS, DEFAULT_LOG_LEVEL, LOGS, SITES, ACCESS, DEVICE_RULES, RESOURCES, DOMAIN_LISTS, LOG_LEVELS } from './constants.js';
 import { planRouting, planTraffic, leaveCustomNode, validateMainUrltest, planMainUrltest } from './traffic.js';
 import { parseDomains, validDomains, changedLists, updateResult } from './resources.js';
 import { parsePing } from './latency.js';
@@ -18,7 +18,11 @@ import { FILTER_MODES, nodesInUse, nodeInUse, planFilter, validateFilter, parseS
 import { shapeCustom, planSettings, planTemplate, referrers, missingDeps, find, SECTION, DIRECT, BLOCK } from './routing.js';
 
 /* 启动项操作走宿主自带的 sight 对象（sight-ui ≥ 0.5.0，包依赖已约束） */
-const initAction = (client, name, action) => client.call('sight', 'setInitAction', { name, action });
+async function initAction(client, name, action) {
+	const r = await client.call('sight', 'setInitAction', { name, action });
+	if (r?.error || r?.result === false) throw new Error(r?.error || 'Request failed');
+	return r;
+}
 const PREFIX = { node: 'node', outbound: 'out', rule: 'rule', ruleset: 'ruleset', dns: 'dns', dnsRule: 'dnsrule' };
 
 /** 纯函数：uci 配置 + 服务状态 → 页面数据 */
@@ -35,6 +39,8 @@ export function shape(cfg, services) {
 	const mode = config.routing_mode || DEFAULT_MODE, custom = shapeCustom(cfg);
 	const macs = key => list(control[key]).map(m => m.toUpperCase());
 	const urltestNodes = list(config.main_urltest_nodes).filter(id => nodeIds.has(id));
+	const rawUrltestNodes = list(config.main_urltest_nodes);
+	const rawUdpUrltestNodes = list(config.main_udp_urltest_nodes);
 	const rawHour = String(sub.auto_update_time ?? '').trim();
 	const autoUpdateTime = /^\d+$/.test(rawHour) && Number(rawHour) >= 0 && Number(rawHour) <= 23 ? String(Number(rawHour)) : DEFAULT_AUTO_UPDATE_TIME;
 	return {
@@ -45,6 +51,8 @@ export function shape(cfg, services) {
 		lastNode: config.sight_last_node === URLTEST && urltestNodes.length >= 2 ? URLTEST : nodeIds.has(config.sight_last_node) ? config.sight_last_node : '',
 		/* 主节点为自动选择时参与测速的节点与参数 */
 		urltestNodes,
+		rawUrltestNodes,
+		rawUdpUrltestNodes,
 		urltestInterval: config.main_urltest_interval || '',
 		urltestTolerance: config.main_urltest_tolerance || '',
 		used: [...nodesInUse(cfg)],
@@ -218,10 +226,23 @@ export function createHomeProxy(client, uci) {
 		},
 		/** 新建（id 为空）或按计划改写节点；计划来自 node.js 的 planNode */
 		async saveNode(id, plan, data) { await writeSection('node', id, plan, id ? null : sectionName(PREFIX.node, data.custom.order)); },
-		/** 正在使用的节点（主节点、UDP 节点、自定义分流的出站）不删，避免服务引用不存在的节点 */
+		/** 正在使用的节点（主节点、UDP 节点、自定义分流的出站）不删；同时清理残留的自动选择候选引用 */
 		async removeNodes(ids, data) {
 			if (ids.some(id => nodeInUse(data, id))) throw new Error('This node is in use');
+			const dropSet = new Set(ids);
+			const configSet = {}, configRemove = [];
+			const cleanList = (cur, key) => {
+				if (!Array.isArray(cur) || !cur.length) return null;
+				const next = cur.filter(id => !dropSet.has(id));
+				if (next.length === cur.length) return null;
+				if (next.length) configSet[key] = next; else configRemove.push(key);
+				return next;
+			};
+			const nextMain = cleanList(data.rawUrltestNodes || data.urltestNodes, 'main_urltest_nodes');
+			cleanList(data.rawUdpUrltestNodes, 'main_udp_urltest_nodes');
+			if (nextMain && nextMain.length < 2 && data.lastNode === URLTEST) configRemove.push('sight_last_node');
 			for (const id of ids) await uci.remove(CONFIG, id);
+			await apply('config', { values: configSet, remove: configRemove });
 		},
 
 		/* --- 自定义分流 --- */
@@ -282,10 +303,17 @@ export function createHomeProxy(client, uci) {
 			const r = await Promise.all(RESOURCES.map(type => call('resources_get_version', { type })));
 			return Object.fromEntries(RESOURCES.map((type, i) => [type, r[i]?.version || null]));
 		},
-		/** @returns {Promise<'updated' | 'failed' | 'busy' | 'latest'>} */
+		/** 异步后台更新规则库，轮询至完成，避免阻塞单线程 rpcd。@returns {Promise<'updated' | 'failed' | 'busy' | 'latest'>} */
 		async updateResource(type) {
 			if (!RESOURCES.includes(type)) throw new Error('Unknown resource');
-			return updateResult(await call('resources_update', { type }));
+			const start = await call('resources_start', { type });
+			if (start?.started === false) return 'busy';
+			for (let i = 0; i < 90; i++) {
+				await new Promise(done => setTimeout(done, 1000));
+				const st = await call('resources_task', { type });
+				if (!st?.running) return updateResult(st);
+			}
+			return 'failed';
 		},
 		/** @returns {Promise<{ proxy_list: string[], direct_list: string[] }>} */
 		async domainLists() {
@@ -316,7 +344,7 @@ export function createHomeProxy(client, uci) {
 		/** 只走 UDP 的节点由路由器 ping 服务器地址。@returns {Promise<number | 'timeout' | 'unsupported'>} IPv6 地址不支持 */
 		async ping(node) {
 			if (!isIPv4(node.address) && !isHostname(node.address)) return 'unsupported';
-			const r = await client.call('file', 'exec', { command: '/bin/ping', params: ['-4', '-c', '3', '-W', '1', node.address] });
+			const r = await client.call('file', 'exec', { command: '/bin/ping', params: ['-4', '-c', '3', '-W', '1', '--', node.address] });
 			return parsePing(r.stdout) ?? 'timeout';
 		},
 		readLog,
@@ -342,8 +370,8 @@ export function createHomeProxy(client, uci) {
 		},
 		/** 重启 HomeProxy（即时操作，代理中断几秒） */
 		async restart() {
-			const r = await initAction(client, 'homeproxy', 'restart');
-			if (r?.result === false) throw new Error('Restart failed');
+			try { await initAction(client, 'homeproxy', 'restart'); }
+			catch { throw new Error('Restart failed'); }
 		},
 	};
 }

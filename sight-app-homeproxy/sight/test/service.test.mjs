@@ -95,12 +95,17 @@ test('写入：主节点 URLTest 与订阅选项（更新时间、允许不安�
 	]);
 });
 
-test('删除节点：在用的（主节点、UDP 节点、出站引用）拒绝', async () => {
-	const { uci } = recorder();
+test('删除节点：在用的（主节点、UDP 节点、出站引用）拒绝，并清理残留的自动选择候选', async () => {
+	const { calls, uci } = recorder();
 	const svc = createHomeProxy({ call: async () => ({}) }, uci);
-	const data = { mainNode: 'n1', udpNode: 'n3', used: ['n2'] };
+	const data = { mainNode: 'n1', udpNode: 'n3', used: ['n2'], rawUrltestNodes: ['n4', 'n5'], lastNode: 'urltest' };
 	for (const id of ['n1', 'n2', 'n3']) await assert.rejects(svc.removeNodes([id], data), /in use/);
 	await svc.removeNodes(['n4'], data);
+	assert.deepEqual(calls, [
+		['remove', 'homeproxy', 'n4'],
+		['set', 'homeproxy', 'config', { main_urltest_nodes: ['n5'] }],
+		['remove', 'homeproxy', 'config', ['sight_last_node']],
+	]);
 });
 
 test('自定义模式：切入时按模板建段并保持开关状态；开关写默认出站并记住上次的去向', async () => {

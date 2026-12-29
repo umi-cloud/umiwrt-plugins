@@ -71,7 +71,7 @@
 	"%s is blocked because %s is on the block-list.": "%s 已被拦截，因为 %s 在拦截表中。",
 	"%s is not blocked: %s is on the allow list.": "%s 未被拦截：%s 在放行名单中。",
 	"%s is not blocked.": "%s 未被拦截。",
-	"Added to your rules. Save the settings below to apply.": "已加入自定义规则，保存下方设置后生效。",
+	"Added to your rules. Save the settings above to apply.": "已加入自定义规则，保存上方设置后生效。",
 	"Never block %s": "始终放行 %s",
 	"Always block %s": "始终拦截 %s",
 	"Add list": "添加列表",
@@ -95,5 +95,15 @@
 	"This list is already added": "这个列表已经添加过",
 	"Use at most 64 characters": "最多 64 个字符",
 	"%d on.": "已开启 %d 个。",
-	"One domain per entry, for example ads.example.com. Its subdomains are blocked too.": "每项一个域名，例如 ads.example.com，其子域名也会一并拦截"
+	"One domain per entry, for example ads.example.com. Its subdomains are blocked too.": "每项一个域名，例如 ads.example.com，其子域名也会一并拦截",
+	"Waiting for network…": "正在等待网络就绪…",
+	"dnsmasq is not installed or not available": "未安装 dnsmasq 或服务不可用",
+	"dnsmasq does not support ipset": "dnsmasq 不支持 ipset",
+	"dnsmasq does not support nftset": "dnsmasq 不支持 nftset",
+	"Could not create the block-list file": "无法生成拦截表文件",
+	"Could not read the adblock-fast configuration": "无法读取 adblock-fast 配置",
+	"The downloaded block-list had too few entries": "下载的拦截列表条目过少",
+	"Configured DNS backend (%s) is not supported for domain checks.": "当前配置的 DNS 后端（%s）不支持域名检查。",
+	"Could not update the adblock-fast service": "无法更新 adblock-fast 服务",
+	"Could not restart cron": "无法重启定时任务服务"
 }

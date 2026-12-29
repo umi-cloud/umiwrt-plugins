@@ -7,12 +7,13 @@ const NOT_LAN = 'The terminal is only available when Sight is opened through a L
 const NO_CERT = 'Sight is opened over HTTPS, but the router’s certificate was not found, so the terminal cannot use HTTPS';
 const NO_TTYD = 'ttyd is not installed. Reinstall sight-app-ttyd.';
 const GONE = 'This terminal session no longer exists.';
+const START_FAILED = 'Could not start a terminal session. Too many sessions may be open; end an existing session and try again.';
 
-/** 状态码 → 说明；其余错误原样抛出 */
+/** 状态码 → 说明（保留 kind/status 供调用方识别会话失效）；其余错误原样抛出 */
 export function explain(e, tls = false) {
 	if (e?.kind !== 'status') return e;
-	const text = { 6: NOT_LAN, 8: tls ? NO_CERT : NO_TTYD, 4: GONE }[e.status];
-	return text ? new Error(text) : e;
+	const text = { 6: NOT_LAN, 5: NO_TTYD, 8: tls ? NO_CERT : NO_TTYD, 4: GONE, 9: START_FAILED }[e.status];
+	return text ? Object.assign(new Error(text), { kind: e.kind, status: e.status }) : e;
 }
 
 /** 一次性地址：IPv6 主机名加方括号 */

@@ -6,11 +6,11 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=sight-app-ddns
 PKG_VERSION:=1.2.0
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 
 # root/usr/share/rpcd/ucode/sight.ddns 为 Apache-2.0，其余为 GPL-2.0-only
 PKG_LICENSE:=GPL-2.0-only Apache-2.0
-PKG_LICENSE_FILES:=LICENSE
+PKG_LICENSE_FILES:=LICENSE LICENSE-Apache-2.0
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -20,8 +20,8 @@ define Package/sight-app-ddns
   SUBMENU:=Web Servers/Proxies
   TITLE:=DDNS page for Sight
   PKGARCH:=all
-  # 启动项等系统接口由 sight-ui 0.4.0 起自带的 sight 对象提供
-  EXTRA_DEPENDS:=sight-ui (>=0.5.0)
+  # 共享模块 sight.rpc 与页面组件要求 sight-ui 0.16.0 及以上
+  EXTRA_DEPENDS:=sight-ui (>=0.16.0)
   DEPENDS:=+ddns-scripts +rpcd +rpcd-mod-ucode +ucode-mod-fs +ucode-mod-math +ucode-mod-uci +sight-ui
 endef
 

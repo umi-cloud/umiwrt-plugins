@@ -1,5 +1,5 @@
 <script>
-	import { t, Card, Select, Input, Switch, SettingRow, SettingsGroup, RadioGroup, Disclosure, Feedback, FormActions, ErrorSummary } from '@sight/sdk';
+	import { t, useEditor, Card, Select, Input, Switch, SettingRow, SettingsGroup, RadioGroup, Disclosure, Feedback, FormActions, ErrorSummary } from '@sight/sdk';
 	import { MODES, PROXY_MODES, DEFAULT_PROXY_MODE, CUSTOM, SAME, OFF, DNS_PRESETS, CHINA_DNS_PRESETS, PORT_CHOICES, TEMPLATE_BY_MODE } from './constants.js';
 	import { TEMPLATES } from './routing.js';
 	import { routingForm, routingValues, routingKey, validateRouting } from './traffic.js';
@@ -12,6 +12,7 @@
 	const draft = createDraft(() => routingForm(data), { key: routingKey });
 	$effect(() => { data; draft.sync(); });
 	const form = $derived(draft.value);
+	useEditor(() => ({ dirty: draft.dirty }));
 	const isCustom = $derived(data.mode === CUSTOM);
 	/* 切到自定义时的初始配置，按当前模式给出最接近的一种；只在选了自定义时有意义，不计入草稿 */
 	let template = $state('blank');
@@ -24,7 +25,9 @@
 	/* 「高级」默认收起；用着非默认值或其中有校验错误时展开，不让生效中的设置藏起来 */
 	let advancedOpen = $state(false);
 	$effect(() => { if (data.proxyMode !== DEFAULT_PROXY_MODE || data.udpNode !== SAME || data.ports !== 'common' || !data.ipv6) advancedOpen = true; });
-	const tunDisabled = m => (m === 'redirect_tun' || m === 'tun') && data.features?.hp_has_tun === false && form.proxyMode !== m;
+	const tunDisabled = m => (m === 'redirect_tun' || m === 'tun') && (data.features?.hp_has_tun === false || data.features?.hp_has_ip_full === false) && form.proxyMode !== m;
+	const modeDisabled = m => m === 'gfwlist' && data.features?.hp_has_dnsmasq_nftset === false && form.mode !== m;
+	const udpDisabled = v => v !== OFF && form.proxyMode === 'redirect_tproxy' && data.features?.hp_has_tproxy === false && form.udpNode !== v;
 
 	async function submit(event) {
 		event.preventDefault();
@@ -59,9 +62,9 @@
 	<form class="hp-form" onsubmit={submit} aria-label={t('Routing')}>
 		<ErrorSummary {errors} bind:this={summary} />
 		<SettingsGroup title={t('Routing')}>
-			<SettingRow id="hp-mode" label={t('What goes through the proxy')} description={form.mode === CUSTOM ? t('Your own rules decide where each kind of traffic goes. Set them up below.') : t('Traffic not covered goes out directly.')}>
-				<Select id="hp-mode" aria-describedby="hp-mode-description" bind:value={form.mode} disabled={locked} aria-label={t('What goes through the proxy')}>
-					{#each [...MODES, CUSTOM] as m}<option value={m}>{modeLabel(m)}</option>{/each}
+			<SettingRow id="hp-mode" label={t('What goes through the proxy')} description={form.mode === CUSTOM ? t('Your own rules decide where each kind of traffic goes. Set them up below.') : t('Traffic not covered goes out directly.')} error={err('hp-mode')}>
+				<Select id="hp-mode" aria-describedby="hp-mode-description" bind:value={form.mode} disabled={locked} aria-label={t('What goes through the proxy')} aria-invalid={!!err('hp-mode')}>
+					{#each [...MODES, CUSTOM] as m}<option value={m} disabled={modeDisabled(m)}>{modeLabel(m)}</option>{/each}
 				</Select>
 			</SettingRow>
 			{#if form.mode === CUSTOM && !isCustom}
@@ -95,10 +98,10 @@
 					</Select>
 				</SettingRow>
 				{#if form.mode !== CUSTOM}
-					<SettingRow id="hp-udp" label={t('UDP traffic')} description={t('Games and voice calls use UDP. Send it through the main node, a different node, or directly.')}>
+					<SettingRow id="hp-udp" label={t('UDP traffic')} description={t('Games and voice calls use UDP. Send it through the main node, a different node, or directly.')} error={err('hp-udp')}>
 						<Select id="hp-udp" aria-describedby="hp-udp-description" bind:value={form.udpNode} disabled={locked} aria-label={t('UDP traffic')} aria-invalid={!!err('hp-udp')}>
-							{#each [SAME, OFF] as v}<option value={v}>{udpLabel(v)}</option>{/each}
-							{#each data.nodes as n (n.id)}<option value={n.id}>{n.label}</option>{/each}
+							{#each [SAME, OFF] as v}<option value={v} disabled={udpDisabled(v)}>{udpLabel(v)}</option>{/each}
+							{#each data.nodes as n (n.id)}<option value={n.id} disabled={udpDisabled(n.id)}>{n.label}</option>{/each}
 							{#if ![SAME, OFF].includes(form.udpNode) && !data.nodes.some(n => n.id === form.udpNode)}<option value={form.udpNode}>{form.udpNode}</option>{/if}
 						</Select>
 					</SettingRow>

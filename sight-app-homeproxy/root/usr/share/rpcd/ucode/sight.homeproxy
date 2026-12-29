@@ -16,7 +16,7 @@ import { access, lsdir, lstat, mkdir, popen, readfile, rename, rmdir, unlink, wr
 import * as socket from 'socket';
 import { connect } from 'ubus';
 import { cursor } from 'uci';
-import { STATUS, fail, shellquote } from 'sight.rpc';
+import { STATUS, fail, shellquote, read_json, ensure_run_dir, task_alive } from 'sight.rpc';
 
 const HP_DIR = '/etc/homeproxy';
 const RUN_DIR = '/var/run/homeproxy';
@@ -30,13 +30,18 @@ const UDP_TYPES = ['hysteria', 'hysteria2', 'tuic', 'wireguard'];
 const LATENCY_MAX_NODES = 128, LATENCY_TIMEOUT = 3000;
 
 /* sing-box 核心的检查与更新：apk 联网可能超过 rpcd 调用超时，交给后台任务，页面轮询 core_task */
-const CORE_DIR = '/tmp/sight-homeproxy';
+const CORE_DIR = '/var/run/sight-homeproxy';
 const CORE_TASK = CORE_DIR + '/core.json', CORE_LOG = CORE_DIR + '/core.log', CORE_LOCK = CORE_DIR + '/start.lock';
 const CORE_RUNNER = '/usr/libexec/sight-homeproxy-core';
+const CORE_TAG = 'sight-homeproxy-core';
 const CORE_OUTPUT_LIMIT = 8192;
 /* 订阅更新：脚本联网拉取、改配置并重启服务，可能超过 rpcd 调用超时，同样放到后台；结果由脚本写入 subscription_status.json */
 const SUB_SCRIPT = `${HP_DIR}/scripts/update_subscriptions.uc`;
-const SUB_PID = CORE_DIR + '/subscription.pid', SUB_LOG = CORE_DIR + '/subscription.log', SUB_LOCK = CORE_DIR + '/subscription.lock';
+const SUB_PID = CORE_DIR + '/subscription.pid', SUB_STARTED = CORE_DIR + '/subscription.started', SUB_LOG = CORE_DIR + '/subscription.log', SUB_LOCK = CORE_DIR + '/subscription.lock';
+/* 规则库更新：下载远端列表可能耗时数秒，放到后台执行并轮询状态，避免阻塞单线程 rpcd */
+const RES_SCRIPT = `${HP_DIR}/scripts/update_resources.sh`;
+const ACL_MAX_BYTES = 65536;
+const DOMAIN_RE = /^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
 /* 后台进程写入自己的 pid 之前，按开始时间判断它是否还在启动中 */
 const SPAWN_GRACE = 30;
 /* 系统日志里保留的 sing-box 报错条数 */
@@ -46,12 +51,6 @@ const CLK_TCK = 100;
 
 function has_kernel_module(kmod) {
 	return (system(sprintf('[ -e "/lib/modules/$(uname -r)"/%s ]', shellquote(kmod))) === 0);
-}
-
-/* 上游的文本规整：去首尾空白、CRLF 转 LF、保证以换行结尾 */
-function normalize_text(s) {
-	s = replace(trim(s), /\r\n?/g, '\n');
-	return match(s, /\n$/) ? s : s + '\n';
 }
 
 /* 逐行读取命令输出 */
@@ -64,9 +63,6 @@ function each_line(cmd, fn) {
 	fd.close();
 }
 
-function read_json(path) {
-	try { return json(readfile(path) || ''); } catch { return null; }
-}
 /* 先写临时文件再改名，读取方不会看到写了一半的内容 */
 function write_json(path, value) {
 	writefile(path + '.tmp', sprintf('%J', value));
@@ -80,11 +76,45 @@ function stat_fields(pid) {
 	return end < 0 ? null : split(trim(substr(stat, end + 1)), ' ');
 }
 
+/* 后台任务目录锁：异常残留超过 stale_sec 且无在途任务时经 reap 锁串行回收 */
+function acquire_lock(lock_path, is_running, stale_sec) {
+	if (!ensure_run_dir(CORE_DIR))
+		return false;
+	const stale = stale_sec ?? 60;
+	if (!mkdir(lock_path, 0o700)) {
+		const reap = lock_path + '.reap';
+		const rst = lstat(reap);
+		if (rst && rst.type == 'directory' && (time() - rst.mtime) >= stale)
+			rmdir(reap);
+		if (!mkdir(reap, 0o700))
+			return false;
+		let acquired = false;
+		try {
+			const st = lstat(lock_path);
+			const age = st ? time() - st.mtime : 0;
+			if (st && st.type == 'directory' && age >= stale && !is_running()) {
+				rmdir(lock_path);
+				acquired = !!mkdir(lock_path, 0o700);
+			}
+		} catch (e) {
+		}
+		rmdir(reap);
+		if (!acquired)
+			return false;
+	}
+	if (is_running()) {
+		rmdir(lock_path);
+		return false;
+	}
+	return true;
+}
+
 /* 后台任务的状态；进程已不在（没能启动、被杀、异常退出）却仍标着 running 时改记为失败 */
 function core_task_state() {
 	const t = read_json(CORE_TASK);
 	if (t?.state === 'running') {
-		const alive = t.pid ? access(`/proc/${t.pid}`) : time() - (t.started || 0) < SPAWN_GRACE;
+		const dt = time() - (t.started || 0);
+		const alive = t.pid ? task_alive(t.pid, CORE_TAG) : (dt >= -5 && dt < SPAWN_GRACE);
 		if (!alive) {
 			t.state = 'failed';
 			t.code = -1;
@@ -94,13 +124,47 @@ function core_task_state() {
 	return t;
 }
 
-/* 后台订阅更新是否还在进行：pid 文件里的进程仍在，且确实是更新脚本 */
+/* 后台订阅更新是否还在进行：pid 文件里的进程仍在，且确实是更新脚本；刚拉起尚未写入 pid 的短窗口也视为进行中 */
 function subscription_running() {
 	const pid = trim(readfile(SUB_PID) || '');
-	if (!match(pid, /^\d+$/))
-		return false;
-	const cmdline = readfile(`/proc/${pid}/cmdline`) || '';
-	return index(cmdline, 'update_subscriptions') !== -1;
+	if (match(pid, /^\d+$/)) {
+		const cmdline = readfile(`/proc/${pid}/cmdline`) || '';
+		if (index(cmdline, 'update_subscriptions') !== -1)
+			return true;
+	}
+	const started = int(trim(readfile(SUB_STARTED) || '0'));
+	if (started > 0) {
+		const dt = time() - started;
+		if (dt >= -5 && dt < 15)
+			return true;
+	}
+	return false;
+}
+
+function res_paths(type) {
+	return {
+		pid: `${CORE_DIR}/res-${type}.pid`,
+		started: `${CORE_DIR}/res-${type}.started`,
+		status: `${CORE_DIR}/res-${type}.status`,
+		lock: `${CORE_DIR}/res-${type}.lock`,
+	};
+}
+
+function res_running(type) {
+	const p = res_paths(type);
+	const pid = trim(readfile(p.pid) || '');
+	if (match(pid, /^\d+$/)) {
+		const cmdline = readfile(`/proc/${pid}/cmdline`) || '';
+		if (index(cmdline, 'update_resources') !== -1)
+			return true;
+	}
+	const started = int(trim(readfile(p.started) || '0'));
+	if (started > 0) {
+		const dt = time() - started;
+		if (dt >= -5 && dt < 15)
+			return true;
+	}
+	return false;
 }
 
 function monotonic_ms() {
@@ -129,8 +193,22 @@ const methods = {
 		call: function(req) {
 			if (!(req.args?.type in ACL_LISTS))
 				return { result: false, error: 'illegal type' };
+			const raw = req.args.content;
+			if (raw != null && (type(raw) !== 'string' || length(raw) > ACL_MAX_BYTES))
+				return { result: false, error: 'content too large' };
 
-			const content = req.args.content ? normalize_text(req.args.content) : req.args.content;
+			let content = '';
+			if (raw) {
+				const clean = [];
+				for (let line in split(replace(raw, /\r\n?/g, '\n'), '\n')) {
+					line = lc(trim(line));
+					if (!line) continue;
+					if (!match(line, DOMAIN_RE))
+						return { result: false, error: 'invalid domain' };
+					push(clean, line);
+				}
+				content = length(clean) ? join('\n', clean) + '\n' : '';
+			}
 			mkdir(`${HP_DIR}/resources`);
 			return { result: writefile(`${HP_DIR}/resources/${req.args.type}.txt`, content) != null };
 		}
@@ -143,7 +221,11 @@ const methods = {
 			if (!url)
 				return { result: false, error: 'illegal site' };
 
-			return { result: (system(`/usr/bin/wget --spider -qT3 ${url} 2>"/dev/null"`, 3100) === 0) };
+			if (access('/usr/bin/wget', 'x'))
+				return { result: (system(`/usr/bin/wget --spider -qT3 -- ${url} 2>"/dev/null"`, 3500) === 0) };
+			if (access('/bin/uclient-fetch', 'x'))
+				return { result: (system(`/bin/uclient-fetch --spider -q -T 3 -- ${url} 2>"/dev/null"`, 3500) === 0) };
+			return { result: false };
 		}
 	},
 
@@ -175,10 +257,16 @@ const methods = {
 						features[tag] = true;
 			});
 
-			features.hp_has_ip_full = access('/usr/libexec/ip-full');
+			features.hp_has_ip_full = !!access('/usr/libexec/ip-full');
 			features.hp_has_tcp_brutal = has_kernel_module('brutal.ko');
-			features.hp_has_tproxy = has_kernel_module('nft_tproxy.ko') || access('/etc/modules.d/nft-tproxy');
-			features.hp_has_tun = has_kernel_module('tun.ko') || access('/etc/modules.d/30-tun');
+			features.hp_has_tproxy = !!(has_kernel_module('nft_tproxy.ko') || access('/etc/modules.d/nft-tproxy'));
+			features.hp_has_tun = !!(has_kernel_module('tun.ko') || access('/etc/modules.d/30-tun'));
+			let has_nftset = false;
+			each_line('/usr/sbin/dnsmasq --version 2>/dev/null', (line) => {
+				if (match(line, /\bnftset\b/) && !match(line, /\bno-nftset\b/))
+					has_nftset = true;
+			});
+			features.hp_has_dnsmasq_nftset = has_nftset;
 
 			return features;
 		}
@@ -201,7 +289,43 @@ const methods = {
 			if (!(req.args?.type in RESOURCE_TYPES))
 				return { status: 255, error: 'illegal type' };
 
-			return { status: system(`${HP_DIR}/scripts/update_resources.sh ${shellquote(req.args.type)}`) };
+			return { status: system(`${RES_SCRIPT} ${shellquote(req.args.type)}`, 15000) };
+		}
+	},
+	/* 异步后台更新规则库：不阻塞单线程 rpcd，页面经 resources_task 轮询完成状态 */
+	resources_start: {
+		args: { type: 'type' },
+		call: function(req) {
+			const t = req.args?.type;
+			if (!(t in RESOURCE_TYPES))
+				return fail(req, STATUS.INVALID_ARGUMENT);
+			const p = res_paths(t);
+			if (!acquire_lock(p.lock, () => res_running(t)))
+				return { started: false };
+			let ok = false;
+			try {
+				unlink(p.pid);
+				unlink(p.status);
+				writefile(p.started, `${time()}\n`);
+				system(`sh -c 'echo $$ > ${p.pid}; rm -f ${p.started}; ${RES_SCRIPT} ${shellquote(t)}; rc=$?; printf "%d\\n" "$rc" > ${p.status}.tmp && mv -f ${p.status}.tmp ${p.status}; rm -f ${p.pid}' </dev/null >/dev/null 2>&1 &`);
+				ok = true;
+			} catch (e) {
+			}
+			rmdir(p.lock);
+			return { started: ok };
+		}
+	},
+	resources_task: {
+		args: { type: 'type' },
+		call: function(req) {
+			const t = req.args?.type;
+			if (!(t in RESOURCE_TYPES))
+				return fail(req, STATUS.INVALID_ARGUMENT);
+			const p = res_paths(t);
+			const running = res_running(t);
+			const raw = trim(readfile(p.status) || '');
+			const status = match(raw, /^\d+$/) ? int(raw) : null;
+			return { running, status };
 		}
 	},
 
@@ -280,20 +404,19 @@ const methods = {
 			if (!access('/usr/bin/apk'))
 				return fail(req, STATUS.NOT_SUPPORTED);
 
-			mkdir(CORE_DIR, 0o700);
-			if (!mkdir(CORE_LOCK))
+			if (!acquire_lock(CORE_LOCK, () => core_task_state()?.state === 'running'))
 				return { task: core_task_state(), started: false };
-			const current = core_task_state();
-			if (current?.state === 'running') {
-				rmdir(CORE_LOCK);
-				return { task: current, started: false };
-			}
 			const t = { action, state: 'running', started: time() };
-			write_json(CORE_TASK, t);
-			writefile(CORE_LOG, '');
-			system(`${CORE_RUNNER} ${action} ${t.started} </dev/null >>${CORE_LOG} 2>&1 &`);
+			let ok = false;
+			try {
+				write_json(CORE_TASK, t);
+				writefile(CORE_LOG, '');
+				system(`${CORE_RUNNER} ${action} ${t.started} </dev/null >>${CORE_LOG} 2>&1 &`);
+				ok = true;
+			} catch (e) {
+			}
 			rmdir(CORE_LOCK);
-			return { task: t, started: true };
+			return ok ? { task: t, started: true } : { task: core_task_state(), started: false };
 		}
 	},
 
@@ -303,18 +426,20 @@ const methods = {
 			if (!access(SUB_SCRIPT))
 				return fail(req, STATUS.NOT_FOUND);
 
-			mkdir(CORE_DIR, 0o700);
-			if (!mkdir(SUB_LOCK))
+			if (!acquire_lock(SUB_LOCK, subscription_running))
 				return { started: false };
-			if (subscription_running()) {
-				rmdir(SUB_LOCK);
-				return { started: false };
+			let ok = false;
+			try {
+				unlink(SUB_PID);
+				writefile(SUB_STARTED, `${time()}\n`);
+				writefile(SUB_LOG, '');
+				/* 子 shell 先记下自己的 pid 再 exec 成脚本，pid 文件因此就是脚本进程 */
+				system(`sh -c 'echo $$ > ${SUB_PID}; rm -f ${SUB_STARTED}; exec ${SUB_SCRIPT}' </dev/null >>${SUB_LOG} 2>&1 &`);
+				ok = true;
+			} catch (e) {
 			}
-			writefile(SUB_LOG, '');
-			/* 子 shell 先记下自己的 pid 再 exec 成脚本，pid 文件因此就是脚本进程 */
-			system(`sh -c 'echo $$ > ${SUB_PID}; exec ${SUB_SCRIPT}' </dev/null >>${SUB_LOG} 2>&1 &`);
 			rmdir(SUB_LOCK);
-			return { started: true };
+			return { started: ok };
 		}
 	},
 
@@ -345,7 +470,8 @@ const methods = {
 			const uci = cursor();
 			const self_mark = uci.get('homeproxy', 'infra', 'self_mark') || '100';
 			const mark = match(self_mark, /^0x/i) ? int(substr(self_mark, 2), 16) : int(self_mark);
-			const results = {}, targets = [], seen = {};
+			const results = {}, targets = [], seen = {}, dns_cache = {};
+			const dns_deadline = monotonic_ms() + 4500;
 			for (let id in ids) {
 				if (type(id) !== 'string' || seen[id])
 					continue;
@@ -362,8 +488,18 @@ const methods = {
 					results[id] = 'error';
 				else {
 					const host = replace(node.address, /^\[|\]$/g, '');
-					const ai = socket.addrinfo(host, `${port}`, { socktype: socket.SOCK_STREAM, flags: socket.AI_ADDRCONFIG }) || [];
-					const pick = filter(ai, a => a.family === socket.AF_INET)[0] || ai[0];
+					const key = `${host}:${port}`;
+					let pick;
+					if (key in dns_cache) {
+						pick = dns_cache[key];
+					} else if (monotonic_ms() >= dns_deadline) {
+						results[id] = 'timeout';
+						continue;
+					} else {
+						const ai = socket.addrinfo(host, `${port}`, { socktype: socket.SOCK_STREAM, flags: socket.AI_ADDRCONFIG }) || [];
+						pick = filter(ai, a => a.family === socket.AF_INET)[0] || ai[0] || null;
+						dns_cache[key] = pick;
+					}
 					if (pick)
 						push(targets, { id, ai: pick });
 					else

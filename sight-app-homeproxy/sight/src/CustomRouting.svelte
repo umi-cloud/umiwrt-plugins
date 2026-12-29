@@ -2,8 +2,8 @@
 	import { t, useEditor, requestLeave, Card, Table, Button, Badge, Switch, Select, Tabs, Toolbar, Drawer, Dialog, Feedback, Callout, SettingRow, Disclosure, FormActions, ErrorSummary } from '@sight/sdk';
 	import { URLTEST } from './constants.js';
 	import { problems as findProblems, referrers, missingDeps, find, moved, planOrder, conditions, settingsForm, validateSettings, BLOCK_TARGET, KEEP_TARGET, DIRECT, BLOCK, BUILTIN_DNS, STRATEGIES } from './routing.js';
-	import { outboundName, dnsName, kindName, strategyName, listText, nodesText } from './labels.js';
-	import { createDraft, showErrors } from './draft.svelte.js';
+	import { outboundName, dnsName, strategyName, listText, nodesText } from './labels.js';
+	import { createDraft, onDiscard, showErrors } from './draft.svelte.js';
 	import RuleForm from './RuleForm.svelte';
 	import RoutingItemForm from './RoutingItemForm.svelte';
 
@@ -61,6 +61,7 @@
 	/* --- 编辑抽屉 --- */
 	let editingItem = $state(null);   // { kind, raw }
 	useEditor(() => ({ dirty: draft.dirty || orderDirty }));
+	onDiscard(() => { order = null; settingsErrors = []; });
 	async function open(kind, item = null) {
 		if (locked || orderDirty || !await requestLeave()) return;
 		listError = '';
@@ -72,8 +73,7 @@
 	}
 	async function saveItem(plan) {
 		const { kind, raw } = editingItem;
-		const ok = await write(() => svc.saveCustom(kind, raw?.['.name'] || null, plan, c), raw ? t('%s saved.', plan.values.label) : t('%s added.', plan.values.label));
-		if (ok) editingItem = null;
+		await write(() => svc.saveCustom(kind, raw?.['.name'] || null, plan, c), raw ? t('%s saved.', plan.values.label) : t('%s added.', plan.values.label), { onDone: () => { editingItem = null; } });
 	}
 	const addTitle = k => ({ outbound: t('Add outbound'), rule: t('Add rule'), ruleset: t('Add rule set'), dns: t('Add DNS server'), dnsRule: t('Add DNS rule') }[k]);
 	const drawerTitle = $derived(editingItem ? (editingItem.raw ? t('Edit %s', editingItem.raw.label || editingItem.raw['.name']) : addTitle(editingItem.kind)) : '');
@@ -94,13 +94,12 @@
 	function askDelete(kind, item) { listError = ''; deleting = { kind, item, refs: referrers(c, kind, item.id, { t }) }; }
 	async function confirmDelete() {
 		const { kind, item } = deleting;
-		await write(() => svc.removeCustom(kind, item.id, c), t('%s deleted.', item.label));
-		deleting = null;
+		await write(() => svc.removeCustom(kind, item.id, c), t('%s deleted.', item.label), { onDone: () => { deleting = null; } });
 	}
 
 	/* --- 摘要 --- */
 	const COND = { domain: 'Exact domain', domain_suffix: 'Domain', domain_keyword: 'Keyword', domain_regex: 'Domain pattern', ip_cidr: 'IP', ip_is_private: 'Local network addresses',
-		source_ip_cidr: 'Device', source_ip_is_private: 'Local devices', port: 'Port', port_range: 'Ports', source_port: 'Source port', source_port_range: 'Source ports',
+		source_ip_cidr: 'Device', source_ip_is_private: 'Local devices', port: 'Port', port_range: 'Port range', source_port: 'Source port', source_port_range: 'Source ports',
 		network: 'Network', protocol: 'Protocol', rule_set: 'Rule set', process_name: 'Process', process_path: 'Process', process_path_regex: 'Process', user: 'User', ip_version: 'IP version', query_type: 'Query type' };
 	const SHOWN = 2;
 	function matchText(raw, dns) {
@@ -211,6 +210,12 @@
 	</Card>
 
 	<div class="views"><Tabs id={tabsId} label={t('Custom routing')} items={views} bind:value={view} size="compact" /></div>
+	{#if orderDirty}
+		<Callout tone="warning" message={t('You have unsaved rule order changes. Save or cancel them before editing other items.')}>
+			<Button size="compact" disabled={locked} onclick={() => order = null}>{t('Cancel')}</Button>
+			<Button size="compact" variant="primary" disabled={locked} onclick={saveOrder}>{t('Save order')}</Button>
+		</Callout>
+	{/if}
 	{#if listError}<Feedback tone="error" message={listError} />{/if}
 
 	<div {...panel.rules}>
@@ -222,7 +227,7 @@
 					<Button variant="primary" size="compact" disabled={locked || orderDirty} onclick={() => open('rule')}>{t('Add rule')}</Button>
 				{/snippet}
 			</Toolbar>
-			<Table headers={['#', t('Name'), t('Match'), t('Send to'), t('On')]} rows={ruleRows} rowKey={r => r.id} rowAttrs={r => clickable('rule', r)}
+			<Table headers={['#', t('Name'), t('Match'), t('Send to'), t('On')]} rate={[0]} rows={ruleRows} rowKey={r => r.id} rowAttrs={r => clickable('rule', r)}
 				cells={r => [{ text: '' }, { text: r.label }, { text: matchText(r.raw, false) }, { text: targetText(r, false), nowrap: true }, { text: '' }]}
 				cellContent={ruleCell} actions={ruleActions} actionsLabel={t('Actions')} empty={t('No rules yet. Everything follows the default outbound.')} />
 		</Card>
@@ -269,7 +274,7 @@
 						<Button variant="primary" size="compact" disabled={locked || orderDirty} onclick={() => open('dnsRule')}>{t('Add DNS rule')}</Button>
 					{/snippet}
 				</Toolbar>
-				<Table headers={['#', t('Name'), t('Match'), t('Resolve with'), t('On')]} rows={dnsRuleRows} rowKey={r => r.id} rowAttrs={r => clickable('dnsRule', r)}
+				<Table headers={['#', t('Name'), t('Match'), t('Resolve with'), t('On')]} rate={[0]} rows={dnsRuleRows} rowKey={r => r.id} rowAttrs={r => clickable('dnsRule', r)}
 					cells={r => [{ text: '' }, { text: r.label }, { text: matchText(r.raw, true) }, { text: targetText(r, true), nowrap: true }, { text: '' }]}
 					cellContent={dnsRuleCell} actions={dnsRuleActions} actionsLabel={t('Actions')} empty={t('No DNS rules yet. All queries go to the default DNS server.')} />
 			</Card>

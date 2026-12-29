@@ -1,0 +1,66 @@
+# 插件仓库常规校验：单测、ACL JSON、脚本语法、catalog.py 与插件前端产物构建检查
+name: 插件校验
+
+on:
+  pull_request:
+    paths:
+      - 'sight-app-*/**'
+      - 'scripts/**'
+      - '.github/workflows/check.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'sight-app-*/**'
+      - 'scripts/**'
+      - '.github/workflows/check.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 检出宿主 sight-ui（取 SDK 与构建脚本）
+        uses: actions/checkout@v7
+        with:
+          repository: umi-cloud/sight-ui
+          path: _sight-ui
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: _sight-ui/package-lock.json
+
+      - name: 安装宿主依赖
+        working-directory: _sight-ui
+        run: npm ci
+
+      - name: 校验脚本语法、ACL JSON 与目录生成
+        run: |
+          for s in sight-app-*/root/etc/init.d/* sight-app-*/root/etc/uci-defaults/* sight-app-*/root/usr/libexec/sight-*; do
+            [ -f "$s" ] || continue
+            head -n 1 "$s" | grep -q '/bin/sh' && sh -n "$s"
+          done
+          python3 -c '
+          import glob, json
+          for p in sorted(glob.glob("sight-app-*/root/usr/share/rpcd/acl.d/*.json")):
+              json.load(open(p))
+              print("ACL OK:", p)
+          '
+          python3 scripts/catalog.py . /tmp/catalog.json
+
+      - name: 运行全部插件单元测试与前端构建校验
+        run: |
+          for pkg in sight-app-*; do
+            [ -d "$pkg/sight" ] || continue
+            echo "=== 测试 $pkg ==="
+            if ls "$pkg"/sight/test/*.test.mjs >/dev/null 2>&1; then
+              node --import "$PWD/_sight-ui/scripts/sdk-register.mjs" --test "$pkg"/sight/test/*.test.mjs
+            fi
+            echo "=== 构建 $pkg ==="
+            node _sight-ui/scripts/plugin-build.mjs "$pkg" "/tmp/build-$pkg"
+          done

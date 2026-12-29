@@ -8,26 +8,27 @@
 	/* 维护分区上半区（单卡紧凑整合）：sing-box 运行概览与重启、apk 检查与更新、默认折叠的编译特性网格（缺项时自动展开）。 */
 	let { data, svc, locked = false, run, notify, reload, active = false } = $props();
 	const POLL_MS = 2000;
-	let alive = true;
+	let alive = true, version = 0;
 	let status = $state(null), task = $state(null), error = $state('');
 	let confirmRestart = $state(false), confirmUpgrade = $state(false), restarting = $state(false);
 
 	async function load() {
+		const req = ++version;
 		error = '';
 		try {
 			const [s, u] = await Promise.all([svc.clientStatus(), svc.readCoreTask()]);
-			if (!alive) return;
+			if (!alive || req !== version) return;
 			const finished = task?.kind === 'running' && u.kind !== 'running';
 			status = s; task = u;
 			/* 更新完成后版本号与运行状态都变了：让页面重读 */
 			if (finished) await reload();
-		} catch (e) { if (alive) error = errorText(e); }
+		} catch (e) { if (alive && req === version) error = errorText(e); }
 	}
 	/* 进入分区和配置重载（开关代理等）后都重读 */
 	$effect(() => { if (active && data) load(); });
 	const poller = createPoller(load, POLL_MS);
 	$effect(() => { if (active && task?.kind === 'running') poller.start(); else poller.stop(); });
-	onDestroy(() => { alive = false; poller.stop(); });
+	onDestroy(() => { alive = false; version++; poller.stop(); });
 
 	async function start(action) {
 		confirmUpgrade = false;
@@ -94,7 +95,7 @@
 					{#if task.kind === 'available'}<Button variant="primary" size="compact" disabled={locked} onclick={() => confirmUpgrade = true}>{t('Update to %s', task.version)}</Button>{/if}
 				</span>
 			</div>
-			{#if task.kind === 'failed' && task.output.trim()}<div class="out"><LogView text={task.output} label={t('Output')} tail maxHeight="16rem" /></div>{/if}
+			{#if task.kind === 'failed' && task.output.trim()}<div class="out"><LogView text={task.output} label={t('Command output')} tail maxHeight="16rem" /></div>{/if}
 		{/if}
 	</div>
 
@@ -122,6 +123,9 @@
 		border: 1px solid var(--border-subtle); border-radius: var(--radius-lg);
 	}
 	.core-box > :global(dl) { flex: 1; min-width: min(100%, 26rem); }
+	@media (max-width: 600px) {
+		.core-box > :global(dl.dl[data-columns="4"]) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+	}
 	.section { margin: var(--sp-4) 0; padding-top: var(--sp-4); border-top: 1px solid var(--border-subtle); }
 	.update-row { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-4); flex-wrap: wrap; }
 	.update-copy { display: flex; flex-direction: column; gap: var(--sp-1); min-width: 0; flex: 1 1 20rem; font-size: var(--fs-sm); }

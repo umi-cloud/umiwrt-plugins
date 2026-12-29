@@ -8,7 +8,7 @@
 'use strict';
 
 import { md5 } from 'digest';
-import { open, rename, unlink, writefile } from 'fs';
+import { access, lstat, mkdir, open, readfile, rename, rmdir, unlink, writefile } from 'fs';
 import { connect } from 'ubus';
 import { cursor } from 'uci';
 
@@ -80,6 +80,43 @@ function write_status(result, extra) {
 const ubus = connect();
 const sing_features = ubus.call('sight.homeproxy', 'singbox_get_features', {}) || {};
 /* Common var end */
+
+/* 仅记录 scheme://host，避免把订阅地址里的路径/令牌写进系统或服务日志 */
+function redact_url(raw) {
+	const u = parseURL(raw);
+	return u ? `${u.protocol}://${u.host}` : '(redacted)';
+}
+
+/* 互斥锁：防止定时任务 update_crond.sh 与手动更新并发写 /etc/config/homeproxy */
+const UPDATE_LOCK = `${RUN_DIR}/update_subscriptions.lock`;
+const UPDATE_LOCK_PID = `${UPDATE_LOCK}/pid`;
+function acquire_update_lock() {
+	if (mkdir(UPDATE_LOCK, 0o700)) {
+		writefile(UPDATE_LOCK_PID, trim(split(readfile('/proc/self/stat') || '', ' ')[0]) + '\n');
+		return true;
+	}
+	const old_pid = trim(readfile(UPDATE_LOCK_PID) || '');
+	let alive = false;
+	if (match(old_pid, /^\d+$/) && access(`/proc/${old_pid}`)) {
+		const cmd = readfile(`/proc/${old_pid}/cmdline`) || '';
+		if (index(cmd, 'update_subscriptions') !== -1)
+			alive = true;
+	}
+	const st = lstat(UPDATE_LOCK);
+	if (!alive && st && (time() - st.mtime) >= 10) {
+		unlink(UPDATE_LOCK_PID);
+		rmdir(UPDATE_LOCK);
+		if (mkdir(UPDATE_LOCK, 0o700)) {
+			writefile(UPDATE_LOCK_PID, trim(split(readfile('/proc/self/stat') || '', ' ')[0]) + '\n');
+			return true;
+		}
+	}
+	return false;
+}
+function release_update_lock() {
+	unlink(UPDATE_LOCK_PID);
+	rmdir(UPDATE_LOCK);
+}
 
 /* Log */
 system(`mkdir -p ${RUN_DIR}`);
@@ -368,6 +405,7 @@ function parse_uri(uri) {
 			case 'http':
 			case 'tcp':
 				if (params.type === 'http' || params.headerType === 'http') {
+					config.transport = 'http';
 					config.http_host = params.host ? split(urldecode(params.host), ',') : null;
 					config.http_path = params.path ? urldecode(params.path) : null;
 				}
@@ -494,12 +532,13 @@ function main() {
 
 	for (let url in subscription_urls) {
 		url = replace(url, /#.*$/, '');
+		const safe_url = redact_url(url);
 		const groupHash = md5(url);
 		node_cache[groupHash] = {};
 
 		const res = wGET(url, user_agent);
 		if (isEmpty(res)) {
-			log(sprintf('Failed to fetch resources from %s.', url));
+			log(sprintf('Failed to fetch resources from %s.', safe_url));
 			push(sub_status.subscriptions, { hash: groupHash, status: 'fetch_failed' });
 			continue;
 		}
@@ -527,12 +566,13 @@ function main() {
 			const label = config.label;
 			config.label = null;
 			const confHash = md5(sprintf('%J', config)),
-			      nameHash = md5(label);
+			      nameHash = md5(label),
+			      sectionHash = md5(groupHash + '\n' + label);
 			config.label = label;
 
 			if (filter_check(config.label))
 				log(sprintf('Skipping blacklist node: %s.', config.label));
-			else if (node_cache[groupHash][confHash] || node_cache[groupHash][nameHash])
+			else if (node_cache[groupHash][confHash] || node_cache[groupHash][sectionHash])
 				log(sprintf('Skipping duplicate node: %s.', config.label));
 			else {
 				if (config.tls === '1' && allow_insecure === '1')
@@ -544,6 +584,8 @@ function main() {
 				push(node_result, []);
 				push(node_result[length(node_result)-1], config);
 				node_cache[groupHash][confHash] = config;
+				node_cache[groupHash][sectionHash] = config;
+				/* 兼容升级前按 md5(label) 命名的存量同订阅节点 */
 				node_cache[groupHash][nameHash] = config;
 
 				count++;
@@ -551,9 +593,9 @@ function main() {
 		}
 
 		if (count == 0)
-			log(sprintf('No valid node found in %s.', url));
+			log(sprintf('No valid node found in %s.', safe_url));
 		else
-			log(sprintf('Successfully fetched %s nodes of total %s from %s.', count, length(nodes), url));
+			log(sprintf('Successfully fetched %s nodes of total %s from %s.', count, length(nodes), safe_url));
 		push(sub_status.subscriptions, { hash: groupHash, status: count ? 'ok' : 'no_nodes', nodes: count, total: length(nodes) });
 	}
 
@@ -596,15 +638,22 @@ function main() {
 			uci.delete(uciconfig, cfg['.name']);
 			removed++;
 
-			log(sprintf('Removing node: %s.', cfg.label || cfg['name']));
+			log(sprintf('Removing node: %s.', cfg.label || cfg['.name']));
 		} else {
-			map(keys(cfg), (v) => {
-				if (v in node_cache[cfg.grouphash][cfg['.name']])
-					uci.set(uciconfig, cfg['.name'], v, node_cache[cfg.grouphash][cfg['.name']][v]);
-				else
+			const next_cfg = node_cache[cfg.grouphash][cfg['.name']];
+			/* 同时清理已移除的旧键并写入新增选项（如 tls_insecure），跳过 UCI 元数据键 */
+			for (let v in keys(cfg)) {
+				if (substr(v, 0, 1) === '.')
+					continue;
+				if (!(v in next_cfg) || next_cfg[v] === null || next_cfg[v] === '')
 					uci.delete(uciconfig, cfg['.name'], v);
-			});
-			node_cache[cfg.grouphash][cfg['.name']].isExisting = true;
+			}
+			for (let v in keys(next_cfg)) {
+				if (v === 'isExisting' || next_cfg[v] === null || next_cfg[v] === '')
+					continue;
+				uci.set(uciconfig, cfg['.name'], v, next_cfg[v]);
+			}
+			next_cfg.isExisting = true;
 		}
 	});
 	for (let nodes in node_result)
@@ -612,9 +661,12 @@ function main() {
 			if (node.isExisting)
 				return null;
 
-			const nameHash = md5(node.label);
-			uci.set(uciconfig, nameHash, 'node');
-			map(keys(node), (v) => uci.set(uciconfig, nameHash, v, node[v]));
+			/* 段名包含订阅 grouphash，避免不同订阅同名节点相互覆盖 */
+			const sectionHash = md5(node.grouphash + '\n' + node.label);
+			uci.set(uciconfig, sectionHash, 'node');
+			for (let v in keys(node))
+				if (v !== 'isExisting' && node[v] !== null && node[v] !== '')
+					uci.set(uciconfig, sectionHash, v, node[v]);
 
 			added++;
 			log(sprintf('Adding node: %s.', node.label));
@@ -625,15 +677,24 @@ function main() {
 	if (!isEmpty(main_node)) {
 		const first_server = uci.get_first(uciconfig, ucinode);
 		if (first_server) {
-			let main_urltest_nodes;
+			let main_urltest_nodes = [];
 			if (main_node === 'urltest') {
-				main_urltest_nodes = filter(uci.get(uciconfig, ucimain, 'main_urltest_nodes'), (v) => {
+				const orig = uci.get(uciconfig, ucimain, 'main_urltest_nodes') || [];
+				main_urltest_nodes = filter(orig, (v) => {
 					if (!uci.get(uciconfig, v)) {
 						log(sprintf('Node %s is gone, removing from urltest list.', v));
 						return false;
 					}
 					return true;
 				});
+				if (length(main_urltest_nodes) !== length(orig)) {
+					if (length(main_urltest_nodes))
+						uci.set(uciconfig, ucimain, 'main_urltest_nodes', main_urltest_nodes);
+					else
+						uci.delete(uciconfig, ucimain, 'main_urltest_nodes');
+					uci.commit(uciconfig);
+					need_restart = true;
+				}
 			}
 
 			if ((main_node === 'urltest') ? !length(main_urltest_nodes) : !uci.get(uciconfig, main_node)) {
@@ -645,15 +706,24 @@ function main() {
 			}
 
 			if (!isEmpty(main_udp_node) && main_udp_node !== 'same') {
-				let main_udp_urltest_nodes;
+				let main_udp_urltest_nodes = [];
 				if (main_udp_node === 'urltest') {
-					main_udp_urltest_nodes = filter(uci.get(uciconfig, ucimain, 'main_udp_urltest_nodes'), (v) => {
+					const orig_udp = uci.get(uciconfig, ucimain, 'main_udp_urltest_nodes') || [];
+					main_udp_urltest_nodes = filter(orig_udp, (v) => {
 						if (!uci.get(uciconfig, v)) {
 							log(sprintf('Node %s is gone, removing from urltest list.', v));
 							return false;
 						}
 						return true;
 					});
+					if (length(main_udp_urltest_nodes) !== length(orig_udp)) {
+						if (length(main_udp_urltest_nodes))
+							uci.set(uciconfig, ucimain, 'main_udp_urltest_nodes', main_udp_urltest_nodes);
+						else
+							uci.delete(uciconfig, ucimain, 'main_udp_urltest_nodes');
+						uci.commit(uciconfig);
+						need_restart = true;
+					}
 				}
 
 				if ((main_udp_node === 'urltest') ? !length(main_udp_urltest_nodes) : !uci.get(uciconfig, main_udp_node)) {
@@ -667,6 +737,8 @@ function main() {
 		} else {
 			uci.set(uciconfig, ucimain, 'main_node', 'nil');
 			uci.set(uciconfig, ucimain, 'main_udp_node', 'nil');
+			uci.delete(uciconfig, ucimain, 'main_urltest_nodes');
+			uci.delete(uciconfig, ucimain, 'main_udp_urltest_nodes');
 			uci.commit(uciconfig);
 			need_restart = true;
 
@@ -688,7 +760,9 @@ function main() {
 if (isEmpty(subscription_urls))
 	/* 订阅都删掉了：旧结果不再有意义 */
 	unlink(STATUS_FILE);
-else
+else if (!acquire_update_lock()) {
+	log('Another subscription update is already running; skipping.');
+} else {
 	try {
 		call(main);
 	} catch(e) {
@@ -701,3 +775,5 @@ else
 		service_action('stop');
 		service_action('start');
 	}
+	release_update_lock();
+}

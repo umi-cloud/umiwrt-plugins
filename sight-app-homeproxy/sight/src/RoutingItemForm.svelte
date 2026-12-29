@@ -95,7 +95,7 @@
 		{:else}
 			{@render text('path', t('File path'), { placeholder: '/etc/homeproxy/ruleset/example.json' })}
 		{/if}
-		<Field id={fid('format')} label={t('Format')}>
+		<Field id={fid('format')} label={t('Rule set format')}>
 			<Select id={fid('format')} bind:value={form.format} disabled={locked} onchange={() => formatTouched = true}>
 				<option value="binary">{t('Binary (.srs)')}</option>
 				<option value="source">{t('Source (.json)')}</option>

@@ -1,6 +1,6 @@
 <script>
 	import { onDestroy, tick } from 'svelte';
-	import { t, errorText, client, useEditor, activity, uci, pending, saveFlow, fmtBytes, Card, StatusHero, SettingRow, Switch, Button, Checkbox, Field, DynamicList, FormActions, ErrorSummary, Feedback, Select, Input, Badge, Dialog, RadioGroup, Icon } from '@sight/sdk';
+	import { t, errorText, client, useEditor, editing, activity, uci, pending, saveFlow, fmtBytes, Card, StatusHero, SettingRow, Switch, Button, Checkbox, Field, DynamicList, FormActions, ErrorSummary, Feedback, Select, Input, Badge, Drawer, RadioGroup, Icon } from '@sight/sdk';
 	import { createAdblock, validate, validateList, newList, listUsage, MESSAGES } from './service.js';
 	import DomainCheck from './DomainCheck.svelte';
 	import Schedule from './Schedule.svelte';
@@ -11,14 +11,22 @@
 	const POLL_MS = 3000;
 	let data = $state(undefined);   // undefined 读取中，null 未安装
 	let form = $state(null), baseline = $state('');
+	let blockedDraft = $state(''), allowedDraft = $state('');
 	let error = $state(''), errors = $state([]), summary = $state(), busy = $state(false);
 	const locked = $derived(busy || activity.busy);
-	const dirty = $derived(!!form && JSON.stringify(form) !== baseline);
+	const dirty = $derived(!!form && (JSON.stringify(form) !== baseline || !!blockedDraft.trim() || !!allowedDraft.trim()));
 	useEditor(() => ({ dirty, busy }));
+	let seenDiscard = editing.discarded;
+	$effect(() => {
+		if (editing.discarded !== seenDiscard) {
+			seenDiscard = editing.discarded;
+			if (baseline) { form = JSON.parse(baseline); blockedDraft = ''; allowedDraft = ''; errors = []; }
+		}
+	});
 	let alive = true, version = 0, timer;
 	onDestroy(() => { alive = false; version++; clearTimeout(timer); });
 
-	async function load() {
+	async function load({ force = false } = {}) {
 		const request = ++version;
 		clearTimeout(timer);
 		error = '';
@@ -28,22 +36,26 @@
 			data = d;
 			if (d) {
 				const next = { forceDns: d.config.forceDns, lists: d.config.lists, blocked: d.config.blocked, allowed: d.config.allowed };
-				if (!dirty) form = structuredClone(next);
+				if (force || !dirty) form = structuredClone(next);
 				baseline = JSON.stringify(next);
-				/* 下载、处理拦截表期间定时回读状态；暂停中到时（最迟 30 秒）回读 */
+				/* 下载、处理拦截表期间定时回读状态；等待联网慢速轮询；暂停中到时（最迟 30 秒）回读 */
 				if (d.status.paused) timer = setTimeout(load, Math.min(30000, d.status.remaining * 1000 + POLL_MS));
 				else if (d.status.state === 'working') timer = setTimeout(load, POLL_MS);
+				else if (d.status.state === 'waiting') timer = setTimeout(load, 10000);
 			}
 		} catch (e) { if (alive && request === version) error = errorText(e); }
 	}
 	$effect(() => { pending.version; load(); });
 
-	const STATE_TONES = { running: 'success', stopped: 'muted', failed: 'warning', working: 'accent' };
+	const STATE_TONES = { running: 'success', stopped: 'muted', failed: 'warning', working: 'accent', waiting: 'info' };
 	const stateText = s => s.paused ? t('Paused, turns back on in %d min', Math.max(1, Math.ceil(s.remaining / 60)))
-		: ({ running: t('Blocking %d domains', s.entries), stopped: t('Off'), failed: t('Not blocking'), working: t('Updating block-lists…') }[s.state]);
-	const heroTone = () => !data.config.enabled ? 'muted' : data.status.paused ? 'warning' : STATE_TONES[data.status.state];
+		: ({ running: t('Blocking %d domains', s.entries), stopped: t('Off'), failed: t('Not blocking'), working: t('Updating block-lists…'), waiting: t('Waiting for network…') }[s.state] || t('Off'));
+	const heroTone = () => !data.config.enabled ? 'muted' : data.status.paused ? 'warning' : (STATE_TONES[data.status.state] || 'muted');
 	const heroState = () => !data.config.enabled ? 'off' : data.status.paused ? 'paused' : data.status.state;
-	const problemText = p => MESSAGES[p.code] ? t(MESSAGES[p.code], p.info) : (p.info ? `${p.code}: ${p.info}` : p.code);
+	const problemText = p => {
+		const info = p.code === 'errorTooLittleRam' && /^\d+$/.test(p.info) ? fmtBytes(Number(p.info)) : p.info;
+		return MESSAGES[p.code] ? t(MESSAGES[p.code], info) : (info ? `${p.code}: ${info}` : p.code);
+	};
 	/* 列表体积：不足 1 MB 时用 KB，避免显示成 0 MB */
 	const sizeText = b => b < 1048576 ? `${Math.max(1, Math.round(b / 1024))} KB` : fmtBytes(b);
 	const usage = $derived(form ? listUsage(form.lists) : null);
@@ -106,14 +118,21 @@
 	async function save(event) {
 		event.preventDefault();
 		if (locked) return;
+		const bd = blockedDraft.trim();
+		if (bd) { if (!form.blocked.includes(bd)) form.blocked = [...form.blocked, bd]; blockedDraft = ''; }
+		const ad = allowedDraft.trim();
+		if (ad) { if (!form.allowed.includes(ad)) form.allowed = [...form.allowed, ad]; allowedDraft = ''; }
 		errors = validate(form).map(e => ({ ...e, text: t(e.text) }));
 		if (errors.length) { await tick(); summary?.focus(); return; }
 		const { paused, state } = data.status;
-		if (!await apply(() => svc.save(data.config, form)) || !data.config.enabled) return;
-		/* 正常运行时 adblock-fast 已注册配置触发器，应用后由 procd 自行重载；启动失败（如此前没有任何列表）时
-		   没有触发器，须主动重启；暂停中先取消暂停再按新配置重新生成。只取其一，避免两次运行重叠 */
+		const listsChanged = JSON.stringify(form.lists) !== JSON.stringify(data.config.lists);
+		if (!await apply(() => svc.save(data.config, form))) return;
+		/* 确认生效后强制同步表单与基线，吸收后端新分配的 UCI section 名，解除脏态 */
+		await load({ force: true });
+		if (!alive || !data?.config.enabled) return;
+		/* 列表变更、启动失败或暂停恢复时主动后台 dl 重新下载重建（adblock-fast 1.2.4 的 restart 不会重下列表） */
 		if (paused) await runAction(async () => { await svc.resume(); await svc.update(); });
-		else if (state !== 'running') await update();
+		else if (listsChanged || state !== 'running') await update();
 	}
 </script>
 
@@ -131,29 +150,32 @@
 				{#snippet actions()}
 					<Switch checked={data.config.enabled} disabled={locked} aria-label={t('Ad blocking')} onchange={toggle} />
 				{/snippet}
+				{#if data.config.enabled}
+					<div class="actions">
+						{#if data.status.paused}
+							<Button size="compact" variant="primary" disabled={locked} onclick={resumeNow}>{t('Turn back on now')}</Button>
+						{:else}
+							<Button size="compact" disabled={locked || data.status.state === 'working'} onclick={update}>{t('Update now')}</Button>
+							{#if data.status.state === 'running'}
+								<span class="pause" data-adblock="pause">
+									<label class="muted" for="adblock-pause-minutes">{t('Pause for')}</label>
+									<Select id="adblock-pause-minutes" size="compact" bind:value={pauseMinutes} disabled={locked}>
+										{#each PAUSE_OPTIONS as m}<option value={m}>{pauseLabel(m)}</option>{/each}
+									</Select>
+									<Button size="compact" disabled={locked} onclick={pause}>{t('Pause')}</Button>
+								</span>
+							{/if}
+						{/if}
+					</div>
+				{/if}
 			</StatusHero>
 			{#if data.config.enabled && !data.status.paused && data.status.problems.length}
 				<ul class="problems">
-					{#each data.status.problems as p}<li data-tone={p.tone}><Feedback tone={p.tone === 'error' ? 'error' : 'info'} message={problemText(p)} compact /></li>{/each}
+					{#each data.status.problems as p}<li data-tone={p.tone}><Feedback tone={p.tone === 'error' ? 'error' : 'warning'} message={problemText(p)} compact /></li>{/each}
 				</ul>
 			{/if}
-			{#if data.config.enabled}
-				<div class="actions">
-					{#if data.status.paused}
-						<Button size="compact" variant="primary" disabled={locked} onclick={resumeNow}>{t('Turn back on now')}</Button>
-					{:else}
-						<Button size="compact" disabled={locked || data.status.state === 'working'} onclick={update}>{t('Update now')}</Button>
-						{#if data.status.state === 'running'}
-							<span class="pause" data-adblock="pause">
-								<label class="muted" for="adblock-pause-minutes">{t('Pause for')}</label>
-								<Select id="adblock-pause-minutes" size="compact" bind:value={pauseMinutes} disabled={locked}>
-									{#each PAUSE_OPTIONS as m}<option value={m}>{pauseLabel(m)}</option>{/each}
-								</Select>
-								<Button size="compact" disabled={locked} onclick={pause}>{t('Pause')}</Button>
-							</span>
-						{/if}
-					{/if}
-				</div>
+			{#if data.status.dns && !data.status.dnsSupported}
+				<div class="problems"><Feedback tone="warning" message={t('Configured DNS backend (%s) is not supported for domain checks.', data.status.dns)} compact /></div>
 			{/if}
 		</Card>
 
@@ -188,10 +210,10 @@
 			<Card icon="dns" title={t('Your own rules')}>
 				<div class="fields">
 					<Field id="adblock-blocked" label={t('Always block')} help={t('One domain per entry, for example ads.example.com. Its subdomains are blocked too.')}>
-						<DynamicList id="adblock-blocked" bind:values={form.blocked} disabled={locked} placeholder="ads.example.com" />
+						<DynamicList id="adblock-blocked" bind:values={form.blocked} bind:draft={blockedDraft} disabled={locked} placeholder="ads.example.com" />
 					</Field>
 					<Field id="adblock-allowed" label={t('Never block')} help={t('Use this when a site stops working because of ad blocking.')}>
-						<DynamicList id="adblock-allowed" bind:values={form.allowed} disabled={locked} placeholder="example.com" />
+						<DynamicList id="adblock-allowed" bind:values={form.allowed} bind:draft={allowedDraft} disabled={locked} placeholder="example.com" />
 					</Field>
 				</div>
 				<SettingRow id="adblock-force" label={t('Make devices use the router’s DNS')} description={t('Redirects DNS requests that bypass the router, so ad blocking also covers devices with their own DNS settings.')}>
@@ -207,29 +229,30 @@
 
 		<Schedule />
 
-		{#if adding}
-			<Dialog open title={t('Add a list')} confirmLabel={t('Add')} cancelLabel={t('Cancel')} onconfirm={addList} onclose={() => adding = null}>
-				<form class="add" onsubmit={addList} aria-label={t('Add a list')}>
+		<Drawer open={!!adding} title={t('Add a list')} onclose={() => adding = null}>
+			{#if adding}
+				<form class="add" novalidate onsubmit={addList} aria-label={t('Add a list')}>
 					<p class="muted">{t('Use a list of domains, one per line, or a hosts file. The list is downloaded when you save.')}</p>
 					<Field id="adblock-list-url" label={t('Address')} error={addErrors.url ? t(addErrors.url) : ''}>
 						<Input id="adblock-list-url" type="url" bind:value={adding.url} placeholder="https://example.com/list.txt" autocomplete="off" spellcheck="false"
 							aria-invalid={!!addErrors.url} aria-describedby={addErrors.url ? 'adblock-list-url-error' : undefined} />
 					</Field>
 					<Field id="adblock-list-name" label={t('Name (optional)')} error={addErrors.name ? t(addErrors.name) : ''}>
-						<Input id="adblock-list-name" bind:value={adding.name} autocomplete="off" aria-invalid={!!addErrors.name} />
+						<Input id="adblock-list-name" bind:value={adding.name} autocomplete="off" aria-invalid={!!addErrors.name} aria-describedby={addErrors.name ? 'adblock-list-name-error' : undefined} />
 					</Field>
 					<RadioGroup name="adblock-list-action" label={t('Type')} bind:value={adding.action}
 						options={[{ value: 'block', label: t('Block these domains') }, { value: 'allow', label: t('Never block these domains') }]} />
+					<FormActions saveLabel={t('Add')} oncancel={() => adding = null} />
 				</form>
-			</Dialog>
-		{/if}
+			{/if}
+		</Drawer>
 	{/if}
 </div>
 
 <style lang="less">
 	.stack { display: flex; flex-direction: column; gap: var(--sp-4); }
 	.problems { list-style: none; margin: var(--sp-3) 0 0; padding: 0; display: flex; flex-direction: column; gap: var(--sp-2); }
-	.actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); margin-top: var(--sp-3); }
+	.actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
 	.pause { display: inline-flex; align-items: center; gap: var(--sp-2); }
 	.add { display: flex; flex-direction: column; gap: var(--sp-4); }
 	.usage { margin-top: var(--sp-2); }
@@ -239,9 +262,11 @@
 		padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-3); border-radius: var(--radius-lg);
 		background: var(--surface-muted); border: 1px solid var(--border-subtle);
 	}
-	.lists li > :global(:first-child) { min-width: 0; }
+	.lists li > :global(:first-child) { flex: 1 1 auto; min-width: 0; }
+	.lists li :global(input[type="checkbox"]), .lists li :global(.badge) { flex: none; }
+	.lists li :global(label) { min-width: 0; }
 	.lists :global(.remove) { margin-left: auto; flex: none; --icon-size: 1rem; --icon-color: var(--text-muted); }
-	.list-name { color: var(--heading-color); }
+	.list-name { color: var(--heading-color); overflow-wrap: anywhere; word-break: break-word; }
 	.meta { margin-left: var(--sp-2); font-size: var(--fs-xs); }
 	.fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-5); align-items: start; margin-bottom: var(--sp-4); }
 	@container (max-width: 44rem) { .fields { grid-template-columns: 1fr; } }

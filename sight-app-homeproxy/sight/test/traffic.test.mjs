@@ -26,10 +26,13 @@ test('校验：返回 { msg, field }；自定义模式只校验端口与代理�
 	const nodes = [{ id: 'n1' }];
 	assert.deepEqual(validateRouting({ mode: 'global', udpNode: 'n2', ports: 'custom', portsCustom: 'x', dnsServer: 'http://x', chinaDnsServer: '' }, nodes).map(e => e.field), ['portsCustom', 'udpNode', 'dnsCustom']);
 	assert.deepEqual(validateRouting({ mode: 'bypass_mainland_china', udpNode: 'nil', ports: 'all', dnsServer: '8.8.8.8', chinaDnsServer: 'tcp://' }, nodes).map(e => e.field), ['chinaCustom']);
-	assert.deepEqual(validateRouting({ mode: 'global', proxyMode: 'tun', udpNode: 'urltest', ports: 'all', dnsServer: '8.8.8.8' }, nodes, { hp_has_tun: true }), []);
-	assert.equal(validateRouting({ mode: 'global', proxyMode: 'tun', udpNode: 'same', ports: 'common', dnsServer: '8.8.8.8' }, nodes, { hp_has_tun: false })[0].field, 'proxyMode');
+	assert.deepEqual(validateRouting({ mode: 'global', proxyMode: 'tun', udpNode: 'urltest', ports: 'all', dnsServer: '8.8.8.8' }, nodes, { hp_has_tun: true, hp_has_ip_full: true }), []);
+	assert.equal(validateRouting({ mode: 'global', proxyMode: 'tun', udpNode: 'same', ports: 'common', dnsServer: '8.8.8.8' }, nodes, { hp_has_tun: false, hp_has_ip_full: true })[0].field, 'proxyMode');
+	assert.equal(validateRouting({ mode: 'global', proxyMode: 'tun', udpNode: 'same', ports: 'common', dnsServer: '8.8.8.8' }, nodes, { hp_has_tun: true, hp_has_ip_full: false })[0].field, 'proxyMode');
+	assert.equal(validateRouting({ mode: 'gfwlist', proxyMode: 'redirect_tproxy', udpNode: 'nil', ports: 'common', dnsServer: '8.8.8.8' }, nodes, { hp_has_dnsmasq_nftset: false })[0].field, 'mode');
+	assert.equal(validateRouting({ mode: 'global', proxyMode: 'redirect_tproxy', udpNode: 'same', ports: 'common', dnsServer: '8.8.8.8' }, nodes, { hp_has_tproxy: false })[0].field, 'udpNode');
 	assert.equal(validateRouting({ mode: 'global', proxyMode: 'bogus', udpNode: 'same', ports: 'common', dnsServer: '8.8.8.8' }, nodes)[0].msg, 'Unknown proxy mode');
-	assert.deepEqual(validateRouting({ mode: 'custom', proxyMode: 'redirect_tun', udpNode: 'n2', ports: 'common', dnsServer: 'bad' }, nodes, { hp_has_tun: true }), []);
+	assert.deepEqual(validateRouting({ mode: 'custom', proxyMode: 'redirect_tun', udpNode: 'n2', ports: 'common', dnsServer: 'bad' }, nodes, { hp_has_tun: true, hp_has_ip_full: true }), []);
 	assert.equal(validateRouting({ mode: 'weird', ports: 'all' }, nodes)[0].msg, 'Unknown routing mode');
 });
 

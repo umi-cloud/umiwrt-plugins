@@ -4,10 +4,10 @@
 
 'use strict';
 
-import { readfile, popen, stat, glob } from 'fs';
+import { readfile, popen, stat, glob, unlink } from 'fs';
 import { isnan } from 'math';
 import { cursor } from 'uci';
-import { shellquote, init_enabled } from 'sight.rpc';
+import { STATUS, fail, shellquote, init_enabled } from 'sight.rpc';
 
 const uci = cursor();
 
@@ -39,7 +39,13 @@ function trimnonewline(input) {
 }
 
 function get_date(seconds, format) {
-	return trimnonewline( popen(`date -d @${seconds} "+${format}" 2>/dev/null`, 'r')?.read?.('line') );
+	const ts = int(seconds);
+	if (isnan(ts))
+		return '';
+	const p = popen(`date -d @${ts} ${shellquote('+' + (format || '%F %R'))} 2>/dev/null`, 'r');
+	const line = p?.read?.('line');
+	p?.close();
+	return trimnonewline(line || '');
 }
 
 // convert epoch date to given format
@@ -74,27 +80,31 @@ function calc_seconds(interval, unit) {
 	}
 }
 
-// 本机当前地址：载入条目配置后调用 ddns-scripts 自己的 get_current_ip（与更新进程同一套逻辑，支持全部地址来源），
-// 默认值同 dynamic_dns_updater.sh；LUCI_HELPER 置位后检测失败不重试、不写日志；web/script 来源同 lucihelper 限时 3 秒。
-// 条目名作为 $1 传入；全部输出丢弃，只把地址写到临时文件再打印。
-const current_ip_script = `{
+// 本机当前地址：先加载 ddns.global 补齐 ddns_rundir，再载入条目配置并调用 ddns-scripts 自己的 get_current_ip，
+// 通过 ucode system(argv, 4000) 施加硬超时，兼容缺少 /usr/bin/timeout 的 OpenWrt 机型且不泄漏临时文件。
+// $1 为条目名，$2 为输出文件路径。
+const current_ip_script = `
 . /usr/lib/ddns/dynamic_dns_functions.sh
 LUCI_HELPER=1
+load_all_config_options ddns global 2>/dev/null || true
+ddns_rundir="\${ddns_rundir:-/var/run/ddns}"
+mkdir -p "$ddns_rundir"
+DATFILE="$ddns_rundir/sight_ip.$$.dat"
+ERRFILE="$ddns_rundir/sight_ip.$$.err"
+trap 'rm -f "$DATFILE" "$ERRFILE"' EXIT INT TERM
+{
 load_all_config_options ddns "$1" || exit 0
 VERBOSE=0; use_logfile=0; use_syslog=0
-OUT="$ddns_rundir/sight_ip.$$.out"; DATFILE="$ddns_rundir/sight_ip.$$.dat"; ERRFILE="$ddns_rundir/sight_ip.$$.err"
 [ -z "$use_ipv6" ] && use_ipv6=0
 [ -z "$force_ipversion" ] && force_ipversion=0
 [ -z "$use_https" ] && use_https=0
 [ -z "$ip_source" ] && ip_source=network
-[ "$ip_source" = network ] && [ -z "$ip_network" ] && { [ $use_ipv6 -eq 0 ] && ip_network=wan || ip_network=wan6; }
-[ "$ip_source" = web ] && [ -z "$ip_url" ] && { [ $use_ipv6 -eq 0 ] && ip_url=http://checkip.dyndns.com || ip_url=http://checkipv6.dyndns.com; }
+[ "$ip_source" = network ] && [ -z "$ip_network" ] && { [ "$use_ipv6" -eq 0 ] && ip_network=wan || ip_network=wan6; }
+[ "$ip_source" = web ] && [ -z "$ip_url" ] && { [ "$use_ipv6" -eq 0 ] && ip_url=http://checkip.dyndns.com || ip_url=http://checkipv6.dyndns.com; }
 [ "$ip_source" = interface ] && [ -z "$ip_interface" ] && ip_interface=eth1
-sight_ip() { get_current_ip IP && printf %s "$IP" > "$OUT"; }
-case "$ip_source" in web|script) timeout 3 -- sight_ip ;; *) sight_ip ;; esac
+get_current_ip IP && printf '%s' "$IP" > "$2"
 } >/dev/null 2>&1
-[ -f "$OUT" ] && cat "$OUT"
-rm -f "$OUT" "$DATFILE" "$ERRFILE"`;
+`;
 
 const methods = {
 	get_current_ip: {
@@ -107,31 +117,60 @@ const methods = {
 			}
 			uci.unload('ddns');
 
-			const p = popen(`/bin/sh -c ${shellquote(current_ip_script)} sight_ip ${shellquote(name)}`, 'r');
-			const out = trim(p?.read('all') || '');
-			p?.close();
+			const rand = readfile('/dev/urandom', 6);
+			const suffix = length(rand) == 6 ? hexenc(rand) : `${time()}`;
+			const out_path = `/tmp/sight_ddns_ip_${suffix}.out`;
+			unlink(out_path);
+			system(['/bin/sh', '-c', current_ip_script, 'sight_ip', name, out_path], 4000);
+			const out = trim(readfile(out_path) || '');
+			unlink(out_path);
 
 			// 只接受地址字符，其余视为检测不到
 			return { ip: match(out, /^[0-9A-Fa-f:.]+$/) ? out : null };
 		}
 	},
 
+	/* 单条目启停：校验白名单条目名与动作后以参数数组调用 lucihelper，替代 ACL 通配符 file.exec */
+	service_action: {
+		args: { service_name: 'service_name', action: 'start' },
+		call: function(request) {
+			const name = request.args?.service_name;
+			const action = request.args?.action;
+			if (type(name) != 'string' || !match(name, /^[A-Za-z0-9_]+$/) || !(action in ['start', 'stop']))
+				return fail(request, STATUS.INVALID_ARGUMENT);
+			if (uci.get('ddns', name) != 'service') {
+				uci.unload('ddns');
+				return fail(request, STATUS.NOT_FOUND);
+			}
+			uci.unload('ddns');
+
+			const rc = system([luci_helper, '-S', name, '--', action], 10000);
+			return rc == 0 ? { result: true } : { result: false, code: rc };
+		}
+	},
+
 	get_services_log: {
 		args: { service_name: 'service_name' },
 		call: function(request) {
+			const name = request.args?.service_name;
+			if (type(name) != 'string' || !match(name, /^[A-Za-z0-9_]+$/)) {
+				uci.unload();
+				return fail(request, STATUS.INVALID_ARGUMENT);
+			}
+
 			let result = 'File not found or empty';
 			
 			// Get the log directory. Fall back to '/var/log/ddns' if not found
 			let logdir = uci.get('ddns', 'global', 'ddns_logdir') || ddns_log_path;
 
 			// Fall back to default logdir with insecure path
-			if (match(logdir, /\.\.\//)) {
+			if (!match(logdir, /^\//) || match(logdir, /(^|\/)\.\.(\/|$)/)) {
 				logdir = ddns_log_path;
 			}
 
-			// Check if service_name is provided and log file exists
-			if (request.args && request.args.service_name && stat(`${logdir}/${request.args.service_name}.log`)?.type == 'file' ) {
-				result = readfile(`${logdir}/${request.args.service_name}.log`);
+			// Check if log file exists
+			if (stat(`${logdir}/${name}.log`)?.type == 'file') {
+				result = readfile(`${logdir}/${name}.log`);
 			}
 
 			uci.unload();
@@ -152,28 +191,9 @@ const methods = {
 				if (section == '.anonymous')
 					return;
 
+				/* 只读缓存的 .ip 文件，不在此处同步发无超时的 DNS 查询，避免阻塞单线程 rpcd */
 				if (stat(`${rundir}/${section}.ip`)?.type == 'file') {
 					ip = readfile(`${rundir}/${section}.ip`);
-				} else {
-					const dnsServer = s['dns_server'] || '';
-					const forceIpVersion = int(s['force_ipversion'] || 0);
-					const forceDnsTcp = int(s['force_dnstcp'] || 0);
-					// const isGlue = int(s['is_glue'] || 0);
-					const useIpv6 = int(s['use_ipv6'] || 0);
-					const lookupHost = s['lookup_host'] || '_nolookup_';
-					let command = [luci_helper];
-
-					if (useIpv6 == 1) push(command, '-6');
-					if (forceIpVersion == 1) push(command, '-f');
-					if (forceDnsTcp == 1) push(command, '-t');
-					// if (isGlue == 1) push(command, '-g');
-
-					push(command, '-l', shellquote(lookupHost));
-					push(command, '-S', shellquote(section));
-					if (length(dnsServer) > 0) push(command, '-d', shellquote(dnsServer));
-					push(command, '-- get_registered_ip');
-
-					const result = system(`${join(' ', command)}`);
 				}
 
 				lastUpdate = int(readfile(`${rundir}/${section}.update`) || 0);
@@ -188,14 +208,12 @@ const methods = {
 
 				let _uptime = int(uptime());
 
+				/* 保留显式设置的 force_interval=0（只运行一次），不误覆盖为默认 72 */
+				const rawForce = s['force_interval'];
+				const forceVal = (rawForce != null && length(trim('' + rawForce)) > 0 && !isnan(int(rawForce))) ? int(rawForce) : 72;
 				const forcedUpdateInterval = calc_seconds(
-					int(s['force_interval']) || 72,
+					forceVal,
 					s['force_unit'] || 'hours'
-				);
-
-				const checkInterval = calc_seconds(
-					int(s['check_interval']) || 10,
-					s['check_unit'] || 'minutes'
 				);
 
 				let convertedLastUpdate;
@@ -240,7 +258,7 @@ const methods = {
 
 			const services_mtime = stat(ddns_package_path + '/list')?.mtime;
 			let res = {};
-			let ver, control;
+			let ver;
 
 			if (stat(ddns_version_file)?.type == 'file') {
 				ver = readfile(ddns_version_file);

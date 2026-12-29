@@ -6,7 +6,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=sight-app-ttyd
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 
 PKG_LICENSE:=GPL-2.0-only
 PKG_LICENSE_FILES:=LICENSE
@@ -19,8 +19,8 @@ define Package/sight-app-ttyd
   SUBMENU:=Web Servers/Proxies
   TITLE:=Terminal page for Sight
   PKGARCH:=all
-  # sight.rpc 由 sight-ui 0.5.0 起提供，terminal 图标自 0.9.0 起
-  EXTRA_DEPENDS:=sight-ui (>=0.9.0)
+  # sight.rpc（ensure_run_dir / task_alive / task_lock）要求 sight-ui 0.16.0 及以上
+  EXTRA_DEPENDS:=sight-ui (>=0.16.0)
   DEPENDS:=+ttyd +rpcd +rpcd-mod-ucode +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus +ucode-mod-uloop +sight-ui
 endef
 

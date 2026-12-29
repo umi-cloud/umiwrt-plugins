@@ -19,7 +19,7 @@
 			const r = await svc.check(d);
 			if (alive) result = { domain: d, blocked: !!r.blocked, match: r.match || null };
 		} catch (e) {
-			if (alive) result = { domain: d, error: e?.status === 5 ? t('No block-list is loaded right now, so nothing is blocked.') : errorText(e) };
+			if (alive) result = { domain: d, noList: e?.status === 5, error: e?.status === 5 ? t('No block-list is loaded right now, so nothing is blocked.') : errorText(e) };
 		} finally { if (alive) busy = false; }
 	}
 	const text = r => r.blocked
@@ -40,10 +40,10 @@
 		</Field>
 		{#if result}
 			<div class="result" data-result={result.error ? 'error' : result.blocked ? 'blocked' : 'allowed'}>
-				<Feedback tone="info" message={result.error || text(result)} compact />
+				<Feedback tone={result.error && !result.noList ? 'error' : 'info'} message={result.error || text(result)} compact />
 				{#if !result.error}
 					{#if added(result)}
-						<p class="muted">{t('Added to your rules. Save the settings below to apply.')}</p>
+						<p class="muted">{t('Added to your rules. Save the settings above to apply.')}</p>
 					{:else}
 						<Button size="compact" {disabled} onclick={() => onadd(result.blocked ? 'allowed' : 'blocked', result.domain)}>
 							{result.blocked ? t('Never block %s', result.domain) : t('Always block %s', result.domain)}

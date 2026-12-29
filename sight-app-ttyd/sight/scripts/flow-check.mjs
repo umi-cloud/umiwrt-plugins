@@ -61,6 +61,6 @@ try {
 		check(state(id).reason === 'stopped', '页面开启与结束会话');
 	});
 } finally {
-	sh(`for f in /tmp/sight-ttyd/*.json; do id=$(basename "$f" .json); ubus call sight.ttyd stop "{\\"id\\":\\"$id\\"}" >/dev/null 2>&1; done; true`);
+	sh(`for f in /var/run/sight-ttyd/*.json; do id=$(basename "$f" .json); ubus call sight.ttyd stop "{\\"id\\":\\"$id\\"}" >/dev/null 2>&1; done; true`);
 }
 finish();

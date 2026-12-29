@@ -1,15 +1,16 @@
-// 广告过滤（对象 sight.adblock-fast）：adblock-fast 自身没有的页面接口——域名检查、限时暂停与可用内存。
-// 检查直接在当前生效的拦截表里按 DNS 的最长匹配查找；暂停由 sight-adblock-pause 在后台停止服务、到时再启动。
-// 失败按 docs/rpc.md 用状态码。
+// 广告过滤（对象 sight.adblock-fast）：adblock-fast 自身没有的页面接口——域名检查、限时暂停、异步服务动作与可用内存。
+// 检查直接在当前生效的拦截表里按 DNS 的最长匹配查找；暂停由 sight-adblock-pause 在后台停止服务、按单调时钟到时再启动；
+// start/stop/dl 放到后台执行，避免下载与排序阻塞单线程 rpcd。失败按 docs/rpc.md 用状态码。
 
 'use strict';
 
 import * as fs from 'fs';
 import { cursor } from 'uci';
-import { STATUS, fail, shellquote } from 'sight.rpc';
+import { STATUS, fail, shellquote, ensure_run_dir, task_lock, task_unlock } from 'sight.rpc';
 
 const DIR = '/var/run/sight-adblock-fast';
 const RUNNER = '/usr/libexec/sight-adblock-pause';
+const INIT_SCRIPT = '/etc/init.d/adblock-fast';
 const DNSMASQ_FILE = '/var/run/adblock-fast/adblock-fast.dnsmasq';
 /* 各 dns 模式的拦截表位置，与 adblock-fast.uc 的 dns_modes 一致 */
 const FILES = {
@@ -25,12 +26,39 @@ const FILES = {
 };
 const DOMAIN = /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$/;
 const MAX_MINUTES = 1440;
+const ACTIONS = ['start', 'stop', 'dl'];
 
 function config() {
 	const ctx = cursor();
 	const c = { dns: ctx.get('adblock-fast', 'config', 'dns') || 'dnsmasq.servers', enabled: ctx.get('adblock-fast', 'config', 'enabled') == '1' };
 	ctx.unload();
 	return c;
+}
+
+function uptime_sec() {
+	const raw = fs.readfile('/proc/uptime') || '0';
+	return int(split(trim(raw), '.')[0] || '0');
+}
+
+function write_atomic(path, content) {
+	const tmp = path + '.tmp';
+	if (!fs.writefile(tmp, content)) return false;
+	return !!fs.rename(tmp, path);
+}
+
+/* 终止指定进程及其直接子进程（避免暂停脚本遗留 sleep 或在途 stop 进程） */
+function kill_tree(pid) {
+	if (!pid) return;
+	for (let f in fs.glob('/proc/[0-9]*/stat') || []) {
+		const s = fs.readfile(f);
+		if (!s) continue;
+		const rest = split(trim(substr(s, rindex(s, ')') + 1)), ' ');
+		if (int(rest[1]) == pid) {
+			const cpid = match(f, /^\/proc\/(\d+)\//)?.[1];
+			if (cpid) system(['kill', cpid]);
+		}
+	}
+	system(['kill', '' + pid]);
 }
 
 /* 某个域名在各格式里的拦截行与放行行；只有 dnsmasq.servers 用 server=/d/# 把放行域名写进表里 */
@@ -54,15 +82,35 @@ function candidates(mode, domain) {
 	return out;
 }
 
-/* 暂停状态：截止时刻写在 until，后台进程退出（或从未起来）就不算暂停 */
+/* 暂停状态：until 格式为 "<单调截止秒> <令牌>"；后台进程退出（或从未起来）就不算暂停 */
 function pause_state() {
-	const end = int(trim(fs.readfile(DIR + '/until') || '0'));
+	const parts = split(trim(fs.readfile(DIR + '/until') || ''), /\s+/);
+	const end = int(parts[0] || '0');
 	if (!end) return null;
+	const token = parts[1] || '';
 	const pid = int(trim(fs.readfile(DIR + '/pid') || '0'));
 	const alive = pid && index(fs.readfile(`/proc/${pid}/cmdline`) || '', RUNNER) >= 0;
+	const dt = time() - (fs.stat(DIR + '/until')?.mtime ?? 0);
 	/* 刚写下截止时刻、后台进程还没记下 pid 的几秒内也算暂停 */
-	if (!alive && !(time() - (fs.stat(DIR + '/until')?.mtime ?? 0) < 10)) return null;
-	return { until: end, pid: alive ? pid : 0 };
+	if (!alive && !(dt >= -5 && dt < 10)) return null;
+	return { until: end, token, pid: alive ? pid : 0 };
+}
+
+function action_running() {
+	const pid = int(trim(fs.readfile(DIR + '/action.pid') || '0'));
+	if (pid && index(fs.readfile(`/proc/${pid}/cmdline`) || '', 'adblock-fast') >= 0)
+		return true;
+	const started = int(trim(fs.readfile(DIR + '/action.started') || '0'));
+	if (started > 0) {
+		const dt = uptime_sec() - started;
+		if (dt >= 0 && dt < 10) return true;
+	}
+	return false;
+}
+
+function pause_token() {
+	const raw = fs.readfile('/dev/urandom', 8);
+	return length(raw) == 8 ? hexenc(raw) : `${uptime_sec()}`;
 }
 
 function mem_available() {
@@ -73,8 +121,17 @@ function mem_available() {
 const methods = {
 	status: {
 		call: function() {
+			const c = config();
 			const p = pause_state();
-			return { paused: !!p, remaining: p ? max(0, p.until - time()) : 0, mem_available: mem_available() };
+			const now = uptime_sec();
+			return {
+				paused: !!p,
+				remaining: p ? max(0, p.until - now) : 0,
+				mem_available: mem_available(),
+				action_running: action_running(),
+				dns: c.dns,
+				dns_supported: !!FILES[c.dns],
+			};
 		}
 	},
 
@@ -103,29 +160,69 @@ const methods = {
 		}
 	},
 
+	/* 异步执行 start / stop / dl：脱离单线程 rpcd，避免列表下载与合并阻塞整机 RPC */
+	action: {
+		args: { action: 'dl' },
+		call: function(req) {
+			const act = req.args?.action;
+			if (type(act) != 'string' || !(act in ACTIONS)) return fail(req, STATUS.INVALID_ARGUMENT);
+			if (!fs.access(INIT_SCRIPT, 'x')) return fail(req, STATUS.NOT_FOUND);
+			if (!ensure_run_dir(DIR) || !task_lock(DIR, null)) return fail(req, STATUS.UNKNOWN_ERROR);
+			let started = false;
+			try {
+				if (!action_running()) {
+					fs.unlink(DIR + '/action.pid');
+					if (write_atomic(DIR + '/action.started', `${uptime_sec()}\n`)) {
+						system(`sh -c 'echo $$ > ${DIR}/action.pid; rm -f ${DIR}/action.started; exec ${INIT_SCRIPT} ${act}' </dev/null >/dev/null 2>&1 &`);
+						started = true;
+					}
+				}
+			} catch (e) {
+			}
+			task_unlock(DIR);
+			return { started };
+		}
+	},
+
 	pause: {
 		args: { minutes: 15 },
 		call: function(req) {
 			const minutes = req.args?.minutes;
 			if (type(minutes) != 'int' || minutes < 1 || minutes > MAX_MINUTES) return fail(req, STATUS.INVALID_ARGUMENT);
 			if (!config().enabled) return fail(req, STATUS.NOT_SUPPORTED);
-			fs.mkdir(DIR, 0700);
-			const running = pause_state();
-			fs.writefile(DIR + '/until.tmp', `${time() + minutes * 60}\n`);
-			fs.rename(DIR + '/until.tmp', DIR + '/until');
-			/* 已在暂停中只改截止时刻，后台进程每两秒重读 */
-			if (!running) system(`${RUNNER} </dev/null >/dev/null 2>&1 &`);
+			if (!ensure_run_dir(DIR) || !task_lock(DIR, null)) return fail(req, STATUS.UNKNOWN_ERROR);
+			let ok = false;
+			try {
+				const running = pause_state();
+				/* 每次暂停/续期都签发新令牌并终止旧进程，消除到期瞬间续期被旧进程误清的竞态 */
+				const token = pause_token();
+				const until = uptime_sec() + minutes * 60;
+				if (write_atomic(DIR + '/until', `${until} ${token}\n`)) {
+					if (running?.pid) kill_tree(running.pid);
+					fs.unlink(DIR + '/pid');
+					system(`${RUNNER} </dev/null >/dev/null 2>&1 &`);
+					ok = true;
+				}
+			} catch (e) {
+			}
+			task_unlock(DIR);
+			if (!ok) return fail(req, STATUS.UNKNOWN_ERROR);
 			return {};
 		}
 	},
 
-	/* 取消暂停：删掉截止时刻，后台进程随即退出且不启动服务；需要时由页面接着启动或重启 */
+	/* 取消暂停：删掉截止时刻并终止暂停进程树，避免在途 stop 与后续 start 竞态 */
 	resume: {
-		call: function() {
-			const p = pause_state();
-			fs.unlink(DIR + '/until');
-			if (p?.pid) system(['kill', '' + p.pid]);
-			fs.unlink(DIR + '/pid');
+		call: function(req) {
+			if (!ensure_run_dir(DIR) || !task_lock(DIR, null)) return fail(req, STATUS.UNKNOWN_ERROR);
+			try {
+				const p = pause_state();
+				fs.unlink(DIR + '/until');
+				if (p?.pid) kill_tree(p.pid);
+				fs.unlink(DIR + '/pid');
+			} catch (e) {
+			}
+			task_unlock(DIR);
 			return {};
 		}
 	},

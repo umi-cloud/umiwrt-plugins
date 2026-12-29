@@ -18,7 +18,6 @@
 				"ip_source": "IP source",
 				"ip_network": "Network",
 				"interface": "Interface",
-				"update_url": "Update URL",
 				"ip_url": "Detection URL",
 				"check_interval": "Check interval",
 				"check_unit": "Check interval unit",

@@ -89,6 +89,7 @@ test('服务：设置写入只动改过的字段', async () => {
 
 test('更新与错误码：只有带标签的镜像引用能找新版；设备端错误码转成说明', () => {
 	assert.ok(canUpdate('nginx') && canUpdate('ghcr.io/a/b:v1'));
+	assert.ok(!canUpdate('..') && !canUpdate('repo/../evil:latest'));
 	assert.ok(!canUpdate(`sha256:${'a'.repeat(64)}`) && !canUpdate(`nginx@sha256:${'a'.repeat(64)}`) && !canUpdate(''));
 	assert.equal(replyError({ task: {} }), null);
 	const e = replyError({ error: 'not_lan' });
@@ -166,7 +167,11 @@ test('服务：检查更新、批量更新、资源采样与增量日志的调�
 	assert.equal(data.containers[0].ref, 'busybox:stable');
 	assert.deepEqual(data.checks, { 'busybox:stable': { digest: D1, checked: 5 } });
 	assert.equal(updateState(data.containers[0], data.images, data.checks), 'available');
-	assert.equal(data.storage.images.size, 10);
+	/* 主列表加载不调用 /system/df，由存储页按需加载 */
+	assert.equal(calls.some(x => x[0] === 'sight.docker' && x[1] === 'df'), false);
+	const st = await svc.loadStorage(data.images, data.containers, data.rawVolumes);
+	assert.equal(st.storage.images.size, 10);
+	assert.equal(calls.some(x => x[0] === 'sight.docker' && x[1] === 'df'), true);
 
 	await svc.checkStart(['busybox:stable']);
 	assert.deepEqual(calls.at(-1), ['sight.docker', 'check_start', { images: ['busybox:stable'] }]);

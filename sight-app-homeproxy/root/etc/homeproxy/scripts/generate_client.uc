@@ -7,7 +7,7 @@
 
 'use strict';
 
-import { readfile, writefile } from 'fs';
+import { open, readfile, rename, unlink } from 'fs';
 import { isnan } from 'math';
 import { connect } from 'ubus';
 import { cursor } from 'uci';
@@ -103,7 +103,8 @@ const proxy_mode = uci.get(uciconfig, ucimain, 'proxy_mode') || 'redirect_tproxy
 
 const mixed_port = uci.get(uciconfig, uciinfra, 'mixed_port') || '5330';
 
-let self_mark, redirect_port, tproxy_port, tun_name,
+const self_mark = uci.get(uciconfig, 'infra', 'self_mark') || '100';
+let redirect_port, tproxy_port, tun_name,
     tun_addr4, tun_addr6, tun_mtu, tcpip_stack,
     endpoint_independent_nat, udp_timeout;
 
@@ -112,10 +113,8 @@ if (routing_mode === 'custom')
 else
 	udp_timeout = uci.get(uciconfig, 'infra', 'udp_timeout');
 
-if (match(proxy_mode, /redirect/)) {
-	self_mark = uci.get(uciconfig, 'infra', 'self_mark') || '100';
+if (match(proxy_mode, /redirect/))
 	redirect_port = uci.get(uciconfig, 'infra', 'redirect_port') || '5331';
-}
 if (match(proxy_mode, /tproxy/))
 	if (main_udp_node !== 'nil' || routing_mode === 'custom')
 		tproxy_port = uci.get(uciconfig, 'infra', 'tproxy_port') || '5332';
@@ -154,13 +153,15 @@ function parse_dnsserver(server_addr, default_protocol) {
 	if (!match(server_addr, /:\/\//))
 		server_addr = (default_protocol || 'udp') + '://' + (validation('ip6addr', server_addr) ? `[${server_addr}]` : server_addr);
 	server_addr = parseURL(server_addr);
+	if (!server_addr)
+		return null;
 
 	return {
 		type: server_addr.protocol,
-		server: server_addr.hostname,
+		server: replace(server_addr.hostname, /^\[|\]$/g, ''),
 		server_port: strToInt(server_addr.port),
 		path: (server_addr.pathname !== '/') ? server_addr.pathname : null,
-	}
+	};
 }
 
 function parse_dnsquery(strquery) {
@@ -353,6 +354,7 @@ function get_outbound(cfg) {
 	} else {
 		switch (cfg) {
 		case 'block-out':
+			return null;
 		case 'direct-out':
 			return cfg;
 		default:
@@ -561,7 +563,6 @@ if (!isEmpty(main_node)) {
 			rule_set_ip_cidr_match_source: strToBool(cfg.rule_set_ip_cidr_match_source),
 			rule_set_ip_cidr_accept_empty: strToBool(cfg.rule_set_ip_cidr_accept_empty),
 			invert: strToBool(cfg.invert),
-			outbound: get_outbound(cfg.outbound),
 			action: cfg.action,
 			server: get_resolver(cfg.server),
 			strategy: cfg.domain_strategy,
@@ -611,7 +612,7 @@ if (match(proxy_mode, /redirect/))
 		listen: '::',
 		listen_port: int(redirect_port)
 	});
-if (match(proxy_mode, /tproxy/))
+if (tproxy_port)
 	push(config.inbounds, {
 		type: 'tproxy',
 		tag: 'tproxy-in',
@@ -639,16 +640,12 @@ if (match(proxy_mode, /tun/))
 /* Outbound start */
 config.endpoints = [];
 
-/* Default outbounds */
+/* Default outbounds（sing-box 1.13+ 已移除 block 出站，阻断改由 route rule action: 'reject' 实现） */
 config.outbounds = [
 	{
 		type: 'direct',
 		tag: 'direct-out',
 		routing_mark: strToInt(self_mark)
-	},
-	{
-		type: 'block',
-		tag: 'block-out'
 	}
 ];
 
@@ -657,7 +654,9 @@ if (!isEmpty(main_node)) {
 	let urltest_nodes = [];
 
 	if (main_node === 'urltest') {
-		const main_urltest_nodes = uci.get(uciconfig, ucimain, 'main_urltest_nodes') || [];
+		const main_urltest_nodes = filter(uci.get(uciconfig, ucimain, 'main_urltest_nodes') || [], (k) => uci.get(uciconfig, k) === ucinode);
+		if (!length(main_urltest_nodes))
+			die('main_urltest_nodes has no valid node, please check your configuration.');
 		const main_urltest_interval = uci.get(uciconfig, ucimain, 'main_urltest_interval');
 		const main_urltest_tolerance = uci.get(uciconfig, ucimain, 'main_urltest_tolerance');
 
@@ -672,48 +671,58 @@ if (!isEmpty(main_node)) {
 		urltest_nodes = main_urltest_nodes;
 	} else {
 		const main_node_cfg = uci.get_all(uciconfig, main_node) || {};
+		if (isEmpty(main_node_cfg))
+			die(sprintf('Main node %s is missing, please check your configuration.', main_node));
 		if (main_node_cfg.type === 'wireguard') {
-			push(config.endpoints, generate_endpoint(main_node_cfg));
-			config.endpoints[length(config.endpoints)-1].tag = 'main-out';
+			const ep = generate_endpoint(main_node_cfg);
+			if (ep) { ep.tag = 'main-out'; push(config.endpoints, ep); }
 		} else {
-			push(config.outbounds, generate_outbound(main_node_cfg));
-			config.outbounds[length(config.outbounds)-1].tag = 'main-out';
+			const ob = generate_outbound(main_node_cfg);
+			if (ob) { ob.tag = 'main-out'; push(config.outbounds, ob); }
 		}
 	}
 
 	if (main_udp_node === 'urltest') {
-		const main_udp_urltest_nodes = uci.get(uciconfig, ucimain, 'main_udp_urltest_nodes') || [];
-		const main_udp_urltest_interval = uci.get(uciconfig, ucimain, 'main_udp_urltest_interval');
-		const main_udp_urltest_tolerance = uci.get(uciconfig, ucimain, 'main_udp_urltest_tolerance');
+		const main_udp_urltest_nodes = filter(uci.get(uciconfig, ucimain, 'main_udp_urltest_nodes') || [], (k) => uci.get(uciconfig, k) === ucinode);
+		if (length(main_udp_urltest_nodes)) {
+			const main_udp_urltest_interval = uci.get(uciconfig, ucimain, 'main_udp_urltest_interval');
+			const main_udp_urltest_tolerance = uci.get(uciconfig, ucimain, 'main_udp_urltest_tolerance');
 
-		push(config.outbounds, {
-			type: 'urltest',
-			tag: 'main-udp-out',
-			outbounds: map(main_udp_urltest_nodes, (k) => `cfg-${k}-out`),
-			interval: strToTime(main_udp_urltest_interval),
-			tolerance: strToInt(main_udp_urltest_tolerance),
-			idle_timeout: (strToInt(main_udp_urltest_interval) > 1800) ? `${main_udp_urltest_interval * 2}s` : null,
-		});
-		urltest_nodes = [...urltest_nodes, ...filter(main_udp_urltest_nodes, (l) => !~index(urltest_nodes, l))];
+			push(config.outbounds, {
+				type: 'urltest',
+				tag: 'main-udp-out',
+				outbounds: map(main_udp_urltest_nodes, (k) => `cfg-${k}-out`),
+				interval: strToTime(main_udp_urltest_interval),
+				tolerance: strToInt(main_udp_urltest_tolerance),
+				idle_timeout: (strToInt(main_udp_urltest_interval) > 1800) ? `${main_udp_urltest_interval * 2}s` : null,
+			});
+			urltest_nodes = [...urltest_nodes, ...filter(main_udp_urltest_nodes, (l) => !~index(urltest_nodes, l))];
+		} else {
+			dedicated_udp_node = false;
+		}
 	} else if (dedicated_udp_node) {
 		const main_udp_node_cfg = uci.get_all(uciconfig, main_udp_node) || {};
+		if (isEmpty(main_udp_node_cfg))
+			die(sprintf('Main UDP node %s is missing, please check your configuration.', main_udp_node));
 		if (main_udp_node_cfg.type === 'wireguard') {
-			push(config.endpoints, generate_endpoint(main_udp_node_cfg));
-			config.endpoints[length(config.endpoints)-1].tag = 'main-udp-out';
+			const ep = generate_endpoint(main_udp_node_cfg);
+			if (ep) { ep.tag = 'main-udp-out'; push(config.endpoints, ep); }
 		} else {
-			push(config.outbounds, generate_outbound(main_udp_node_cfg));
-			config.outbounds[length(config.outbounds)-1].tag = 'main-udp-out';
+			const ob = generate_outbound(main_udp_node_cfg);
+			if (ob) { ob.tag = 'main-udp-out'; push(config.outbounds, ob); }
 		}
 	}
 
 	for (let i in urltest_nodes) {
 		const urltest_node = uci.get_all(uciconfig, i) || {};
+		if (isEmpty(urltest_node))
+			continue;
 		if (urltest_node.type === 'wireguard') {
-			push(config.endpoints, generate_endpoint(urltest_node));
-			config.endpoints[length(config.endpoints)-1].tag = 'cfg-' + i + '-out';
+			const ep = generate_endpoint(urltest_node);
+			if (ep) { ep.tag = 'cfg-' + i + '-out'; push(config.endpoints, ep); }
 		} else {
-			push(config.outbounds, generate_outbound(urltest_node));
-			config.outbounds[length(config.outbounds)-1].tag = 'cfg-' + i + '-out';
+			const ob = generate_outbound(urltest_node);
+			if (ob) { ob.tag = 'cfg-' + i + '-out'; push(config.outbounds, ob); }
 		}
 	}
 } else if (!isEmpty(default_outbound)) {
@@ -725,37 +734,48 @@ if (!isEmpty(main_node)) {
 			return;
 
 		if (cfg.node === 'urltest') {
+			const valid_list = filter(cfg.urltest_nodes || [], (k) => uci.get(uciconfig, k) === ucinode);
+			if (!length(valid_list))
+				die(sprintf("%s's urltest_nodes has no valid node, please check your configuration.", cfg['.name']));
 			push(config.outbounds, {
 				type: 'urltest',
 				tag: 'cfg-' + cfg['.name'] + '-out',
-				outbounds: map(cfg.urltest_nodes, (k) => `cfg-${k}-out`),
+				outbounds: map(valid_list, (k) => `cfg-${k}-out`),
 				url: cfg.urltest_url,
 				interval: strToTime(cfg.urltest_interval),
 				tolerance: strToInt(cfg.urltest_tolerance),
 				idle_timeout: strToTime(cfg.urltest_idle_timeout),
 				interrupt_exist_connections: strToBool(cfg.urltest_interrupt_exist_connections)
 			});
-			urltest_nodes = [...urltest_nodes, ...filter(cfg.urltest_nodes, (l) => !~index(urltest_nodes, l))];
+			urltest_nodes = [...urltest_nodes, ...filter(valid_list, (l) => !~index(urltest_nodes, l))];
 		} else {
 			const outbound = uci.get_all(uciconfig, cfg.node) || {};
+			if (isEmpty(outbound))
+				die(sprintf("%s's node %s is missing, please check your configuration.", cfg['.name'], cfg.node));
 			if (outbound.type === 'wireguard') {
-				push(config.endpoints, generate_endpoint(outbound));
-				config.endpoints[length(config.endpoints)-1].bind_interface = cfg.bind_interface;
-				config.endpoints[length(config.endpoints)-1].detour = get_outbound(cfg.outbound);
-				if (cfg.domain_resolver)
-					config.endpoints[length(config.endpoints)-1].domain_resolver = {
-						server: get_resolver(cfg.domain_resolver),
-						strategy: cfg.domain_strategy
-					};
+				const ep = generate_endpoint(outbound);
+				if (ep) {
+					ep.bind_interface = cfg.bind_interface;
+					ep.detour = get_outbound(cfg.outbound);
+					if (cfg.domain_resolver)
+						ep.domain_resolver = {
+							server: get_resolver(cfg.domain_resolver),
+							strategy: cfg.domain_strategy
+						};
+					push(config.endpoints, ep);
+				}
 			} else {
-				push(config.outbounds, generate_outbound(outbound));
-				config.outbounds[length(config.outbounds)-1].bind_interface = cfg.bind_interface;
-				config.outbounds[length(config.outbounds)-1].detour = get_outbound(cfg.outbound);
-				if (cfg.domain_resolver)
-					config.outbounds[length(config.outbounds)-1].domain_resolver = {
-						server: get_resolver(cfg.domain_resolver),
-						strategy: cfg.domain_strategy
-					};
+				const ob = generate_outbound(outbound);
+				if (ob) {
+					ob.bind_interface = cfg.bind_interface;
+					ob.detour = get_outbound(cfg.outbound);
+					if (cfg.domain_resolver)
+						ob.domain_resolver = {
+							server: get_resolver(cfg.domain_resolver),
+							strategy: cfg.domain_strategy
+						};
+					push(config.outbounds, ob);
+				}
 			}
 			push(routing_nodes, cfg.node);
 		}
@@ -763,10 +783,15 @@ if (!isEmpty(main_node)) {
 
 	for (let i in filter(urltest_nodes, (l) => !~index(routing_nodes, l))) {
 		const urltest_node = uci.get_all(uciconfig, i) || {};
-		if (urltest_node.type === 'wireguard')
-			push(config.endpoints, generate_endpoint(urltest_node));
-		else
-			push(config.outbounds, generate_outbound(urltest_node));
+		if (isEmpty(urltest_node))
+			continue;
+		if (urltest_node.type === 'wireguard') {
+			const ep = generate_endpoint(urltest_node);
+			if (ep) push(config.endpoints, ep);
+		} else {
+			const ob = generate_outbound(urltest_node);
+			if (ob) push(config.outbounds, ob);
+		}
 	}
 }
 
@@ -885,6 +910,7 @@ if (!isEmpty(main_node)) {
 		if (cfg.enabled !== '1')
 			return null;
 
+		const is_legacy_block = (!cfg.action || cfg.action === 'route') && cfg.outbound === 'block-out';
 		push(config.route.rules, {
 			ip_version: strToInt(cfg.ip_version),
 			protocol: cfg.protocol,
@@ -908,20 +934,25 @@ if (!isEmpty(main_node)) {
 			rule_set: get_ruleset(cfg.rule_set),
 			rule_set_ip_cidr_match_source: strToBool(cfg.rule_set_ip_cidr_match_source),
 			invert: strToBool(cfg.invert),
-			action: cfg.action,
-			outbound: get_outbound(cfg.outbound),
-			override_address: cfg.override_address,
-			override_port: strToInt(cfg.override_port),
-			udp_disable_domain_unmapping: strToBool(cfg.udp_disable_domain_unmapping),
-			udp_connect: strToBool(cfg.udp_connect),
-			udp_timeout: strToTime(cfg.udp_timeout),
-			tls_fragment: strToBool(cfg.tls_fragment),
-			tls_fragment_fallback_delay: strToTime(cfg.tls_fragment_fallback_delay),
-			tls_record_fragment: strToBool(cfg.tls_record_fragment)
+			action: is_legacy_block ? 'reject' : cfg.action,
+			outbound: is_legacy_block ? null : get_outbound(cfg.outbound),
+			override_address: is_legacy_block ? null : cfg.override_address,
+			override_port: is_legacy_block ? null : strToInt(cfg.override_port),
+			udp_disable_domain_unmapping: is_legacy_block ? null : strToBool(cfg.udp_disable_domain_unmapping),
+			udp_connect: is_legacy_block ? null : strToBool(cfg.udp_connect),
+			udp_timeout: is_legacy_block ? null : strToTime(cfg.udp_timeout),
+			tls_fragment: is_legacy_block ? null : strToBool(cfg.tls_fragment),
+			tls_fragment_fallback_delay: is_legacy_block ? null : strToTime(cfg.tls_fragment_fallback_delay),
+			tls_record_fragment: is_legacy_block ? null : strToBool(cfg.tls_record_fragment)
 		});
 	});
 
-	config.route.final = get_outbound(default_outbound);
+	if (default_outbound === 'block-out') {
+		push(config.route.rules, { action: 'reject' });
+		config.route.final = 'direct-out';
+	} else {
+		config.route.final = get_outbound(default_outbound);
+	}
 
 	/* Rule set */
 	uci.foreach(uciconfig, uciruleset, (cfg) => {
@@ -955,4 +986,10 @@ if (routing_mode in ['bypass_mainland_china', 'custom']) {
 /* Experimental end */
 
 system('mkdir -p ' + RUN_DIR);
-writefile(RUN_DIR + '/sing-box-c.json', sprintf('%.J\n', removeBlankAttrs(config)));
+const cfg_tmp = RUN_DIR + '/sing-box-c.json.tmp';
+const cfg_f = open(cfg_tmp, 'w', 0o600);
+if (!cfg_f || cfg_f.write(sprintf('%.J\n', removeBlankAttrs(config))) == null || cfg_f.flush() !== true || cfg_f.close() !== true) {
+	unlink(cfg_tmp);
+	die('Failed to write sing-box client configuration.');
+}
+rename(cfg_tmp, RUN_DIR + '/sing-box-c.json');

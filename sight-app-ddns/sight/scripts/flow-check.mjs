@@ -18,7 +18,7 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const { check, section, sleep, sh, ubus, denied, contract, withAclUser, browser, finish } = await createFlow({ id: 'ddns', outDir: join(ROOT, '.visual-out/flow') });
 
 section('接口签名');
-contract('sight.ddns', { get_current_ip: { service_name: 'String' }, get_services_log: { service_name: 'String' }, get_services_status: {}, get_ddns_state: {}, get_env: {} });
+contract('sight.ddns', { get_current_ip: { service_name: 'String' }, service_action: { service_name: 'String', action: 'String' }, get_services_log: { service_name: 'String' }, get_services_status: {}, get_ddns_state: {}, get_env: {} });
 
 section('ACL：权限来自本包');
 await withAclUser(['sight-ui'], async sid => {
@@ -27,9 +27,9 @@ await withAclUser(['sight-ui'], async sid => {
 await withAclUser(['sight-ui', 'sight-plugin-ddns'], async sid => {
 	for (const [o, m, p] of [['sight.ddns', 'get_ddns_state', {}], ['sight.ddns', 'get_services_status', {}], ['sight.ddns', 'get_current_ip', { service_name: 'no_such_entry' }], ['file', 'list', { path: '/usr/share/ddns/default' }], ['uci', 'get', { config: 'ddns' }]])
 		check((await ubus(sid, o, m, p))?.[0] === 0, `加上本包权限组后可调用 ${o}.${m}`);
-	const helper = params => ubus(sid, 'file', 'exec', { command: '/usr/lib/ddns/dynamic_dns_lucihelper.sh', params });
-	check((await helper(['-S', 'no_such_entry', '--', 'stop']))?.[0] === 0, 'helper 声明的参数放行');
-	check((await helper(['-S', 'x', '--', 'reload']))?.[0] === 6, 'helper 未声明的动作被拒绝');
+	check((await ubus(sid, 'sight.ddns', 'service_action', { service_name: 'no_such_entry', action: 'stop' }))?.[0] === 4, 'service_action 不存在的条目返回 NOT_FOUND');
+	check((await ubus(sid, 'sight.ddns', 'service_action', { service_name: 'x', action: 'reload' }))?.[0] === 2, 'service_action 未声明的动作返回 INVALID_ARGUMENT');
+	check(denied(await ubus(sid, 'file', 'exec', { command: '/usr/lib/ddns/dynamic_dns_lucihelper.sh', params: ['-S', 'x', '--', 'stop'] })), '已移除 file.exec 通配符权限');
 });
 
 try {

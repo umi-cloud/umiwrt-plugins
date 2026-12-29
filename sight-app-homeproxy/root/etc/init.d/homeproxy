@@ -63,15 +63,25 @@ start_service() {
 	config_get_bool auto_update "subscription" "auto_update" "0"
 	if [ "$auto_update" = "1" ]; then
 		config_get auto_update_time "subscription" "auto_update_time" "2"
+		case "$auto_update_time" in
+			[0-9]|1[0-9]|2[0-3]) ;;
+			*) auto_update_time="2" ;;
+		esac
 		sed -i "/#${CONF}_autosetup/d" "/etc/crontabs/root" 2>"/dev/null"
-		echo -e "0 $auto_update_time * * * $HP_DIR/scripts/update_crond.sh #${CONF}_autosetup" >> "/etc/crontabs/root"
+		printf '0 %s * * * %s/scripts/update_crond.sh #%s_autosetup\n' "$auto_update_time" "$HP_DIR" "$CONF" >> "/etc/crontabs/root"
 		/etc/init.d/cron restart
 	fi
 
 	# DNSMasq rules
-	local ipv6_support dns_port
+	local ipv6_support dns_port has_nftset
 	config_get_bool ipv6_support "config" "ipv6_support" "0"
 	config_get dns_port "infra" "dns_port" "5333"
+	has_nftset=0
+	if /usr/sbin/dnsmasq --version 2>/dev/null | grep -Eq '(^|[[:space:]])nftset([[:space:]]|$)' && \
+	   ! /usr/sbin/dnsmasq --version 2>/dev/null | grep -Eq '(^|[[:space:]])no-nftset([[:space:]]|$)'; then
+		has_nftset=1
+	fi
+
 	mkdir -p "$DNSMASQ_DIR"
 	echo -e "conf-dir=$DNSMASQ_DIR" > "$DNSMASQ_DIR/../dnsmasq-homeproxy.conf"
 	case "$routing_mode" in
@@ -83,22 +93,38 @@ start_service() {
 		EOF
 		;;
 	"gfwlist")
-		local gfw_nftset_v6
-		[ "$ipv6_support" -eq "0" ] || gfw_nftset_v6=",6#inet#fw4#homeproxy_gfw_list_v6"
-		sed -r -e "s/(.*)/server=\/\1\/127.0.0.1#$dns_port\nnftset=\/\1\\/4#inet#fw4#homeproxy_gfw_list_v4$gfw_nftset_v6/g" \
-			"$HP_DIR/resources/gfw_list.txt" > "$DNSMASQ_DIR/gfw_list.conf"
+		if [ "$has_nftset" -eq 1 ]; then
+			local gfw_nftset_v6
+			[ "$ipv6_support" -eq "0" ] || gfw_nftset_v6=",6#inet#fw4#homeproxy_gfw_list_v6"
+			sed -r -e '/^[[:space:]]*$/d' -e "s/(.*)/server=\/\1\/127.0.0.1#$dns_port\nnftset=\/\1\\/4#inet#fw4#homeproxy_gfw_list_v4$gfw_nftset_v6/g" \
+				"$HP_DIR/resources/gfw_list.txt" > "$DNSMASQ_DIR/gfw_list.conf"
+		else
+			log "Warning: dnsmasq does not support nftset; GFWList nftset rules skipped (install dnsmasq-full)."
+			sed -r -e '/^[[:space:]]*$/d' -e "s/(.*)/server=\/\1\/127.0.0.1#$dns_port/g" \
+				"$HP_DIR/resources/gfw_list.txt" > "$DNSMASQ_DIR/gfw_list.conf"
+		fi
 		;;
 	"proxy_mainland_china")
-		sed -r -e "s/(.*)/server=\/\1\/127.0.0.1#$dns_port/g" \
+		sed -r -e '/^[[:space:]]*$/d' -e "s/(.*)/server=\/\1\/127.0.0.1#$dns_port/g" \
 			"$HP_DIR/resources/china_list.txt" > "$DNSMASQ_DIR/china_list.conf"
 		;;
 	esac
 
 	if [ "$routing_mode" != "custom" ] && [ -s "$HP_DIR/resources/proxy_list.txt" ]; then
-		local wan_nftset_v6
-		[ "$ipv6_support" -eq "0" ] || wan_nftset_v6=",6#inet#fw4#homeproxy_wan_proxy_addr_v6"
-		sed -r -e '/^\s*$/d' -e "s/(.*)/server=\/\1\/127.0.0.1#$dns_port\nnftset=\/\1\\/4#inet#fw4#homeproxy_wan_proxy_addr_v4$wan_nftset_v6/g" \
-			"$HP_DIR/resources/proxy_list.txt" > "$DNSMASQ_DIR/proxy_list.conf"
+		if [ "$has_nftset" -eq 1 ]; then
+			local wan_nftset_v6
+			[ "$ipv6_support" -eq "0" ] || wan_nftset_v6=",6#inet#fw4#homeproxy_wan_proxy_addr_v6"
+			sed -r -e '/^\s*$/d' -e "s/(.*)/server=\/\1\/127.0.0.1#$dns_port\nnftset=\/\1\\/4#inet#fw4#homeproxy_wan_proxy_addr_v4$wan_nftset_v6/g" \
+				"$HP_DIR/resources/proxy_list.txt" > "$DNSMASQ_DIR/proxy_list.conf"
+		else
+			log "Warning: dnsmasq does not support nftset; proxy_list nftset rules skipped."
+			sed -r -e '/^\s*$/d' -e "s/(.*)/server=\/\1\/127.0.0.1#$dns_port/g" \
+				"$HP_DIR/resources/proxy_list.txt" > "$DNSMASQ_DIR/proxy_list.conf"
+		fi
+	fi
+	if [ -f "/tmp/etc/dnsmasq.conf.$DNSMASQ_UCI_CONFIG" ] && ! /usr/sbin/dnsmasq --test -C "/tmp/etc/dnsmasq.conf.$DNSMASQ_UCI_CONFIG" >>"$LOG_PATH" 2>&1; then
+		log "Error: generated dnsmasq rules failed syntax check; reverting dnsmasq config."
+		rm -rf "$DNSMASQ_DIR/../dnsmasq-homeproxy.conf" "$DNSMASQ_DIR"
 	fi
 	/etc/init.d/dnsmasq restart >"/dev/null" 2>&1
 
@@ -127,15 +153,18 @@ start_service() {
 		config_get tun_name "infra" "tun_name" "singtun0"
 		config_get tun_mark "infra" "tun_mark" "102"
 
-		ip tuntap add mode tun user root name "$tun_name"
+		if ! ip tuntap add mode tun user root name "$tun_name" 2>>"$LOG_PATH"; then
+			log "Error: failed to create TUN interface $tun_name (requires ip-full and kmod-tun)."
+			return 1
+		fi
 		sleep 1s
 		ip link set "$tun_name" up
 
 		ip route replace default dev "$tun_name" table "$table_mark"
 		ip rule add fwmark "$tun_mark" lookup "$table_mark"
 
-		ip -6 route replace default dev "$tun_name" table "$table_mark"
-		ip -6 rule add fwmark "$tun_mark" lookup "$table_mark"
+		ip -6 route replace default dev "$tun_name" table "$table_mark" 2>/dev/null
+		ip -6 rule add fwmark "$tun_mark" lookup "$table_mark" 2>/dev/null
 		;;
 	esac
 
@@ -189,13 +218,16 @@ start_service() {
 
 	echo > "$RUN_DIR/sing-box-c.log"
 
-	# Update permissions for ujail
+	# Update permissions for ujail（配置含节点凭据，仅属主可读）
+	chmod 600 "$RUN_DIR/sing-box-c.json"
 	chown -R sing-box:sing-box "$RUN_DIR"
 
 	# Setup firewall
 	ucode "$HP_DIR/scripts/firewall_pre.uc"
 	utpl -S "$HP_DIR/scripts/firewall_post.ut" > "$RUN_DIR/fw4_post.nft"
-	fw4 reload >"/dev/null" 2>&1
+	if ! fw4 reload >>"$LOG_PATH" 2>&1; then
+		log "Error: fw4 reload failed; firewall rules may be incomplete."
+	fi
 
 	log "sing-box $(sing-box version -n) started."
 }
@@ -233,7 +265,7 @@ stop_service() {
 		 "homeproxy_mangle_prerouting" "homeproxy_mangle_output" \
 		 "homeproxy_mangle_tproxy" "homeproxy_mangle_tproxy_port" \
 		 "homeproxy_mangle_tproxy_lanac" "homeproxy_mangle_mark" \
-		 "homeproxy_mangle_tun" "homeproxy_mangle_tun_mark"; do
+		 "homeproxy_mangle_tun" "homeproxy_mangle_tun_output" "homeproxy_mangle_tun_mark"; do
 		nft flush chain inet fw4 "$i"
 		nft delete chain inet fw4 "$i"
 	done 2>"/dev/null"

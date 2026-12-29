@@ -1,7 +1,7 @@
 <script>
-	import { t, useEditor, Card, Switch, Select, Field, DynamicList, Input, FormActions, SettingRow, SettingsGroup, Disclosure, ErrorSummary } from '@sight/sdk';
+	import { t, useEditor, Card, Switch, Select, DynamicList, Input, FormActions, SettingRow, SettingsGroup, Disclosure, ErrorSummary } from '@sight/sdk';
 	import { FILTER_MODES, filtered, validateFilter } from './subscription.js';
-	import { createDraft, showErrors } from './draft.svelte.js';
+	import { createDraft, onDiscard, showErrors } from './draft.svelte.js';
 
 	/* 订阅分区第二张卡：更新策略（自动更新、每日更新时间、经代理更新、允许跳过证书校验）与节点名称过滤、User-Agent 设置。 */
 	let { data, svc, locked = false, saving = false, write } = $props();
@@ -20,6 +20,7 @@
 	let keywordDraft = $state(''), errors = $state([]), summary = $state();
 	const dirty = $derived(draft.dirty || !!keywordDraft.trim());
 	useEditor(() => ({ dirty }));
+	onDiscard(() => { keywordDraft = ''; errors = []; });
 	const keywords = $derived(keywordDraft.trim() && !filter.keywords.includes(keywordDraft.trim()) ? [...filter.keywords, keywordDraft.trim()] : filter.keywords);
 	const subscribed = $derived(data.nodes.filter(n => n.grouphash));
 	const skipped = $derived(subscribed.filter(n => filtered(n.label, filter.mode, keywords)).length);
@@ -65,15 +66,15 @@
 					</Select>
 				</SettingRow>
 				{#if filter.mode !== 'disabled'}
-					<Field id="hp-filter-keywords" label={t('Keywords')} help={t('Regular expressions are allowed, for example %s or %s. Use plain patterns: \\d, \\b and (?…) are not supported.', '到期|剩余', '^HK')} error={errors.find(e => e.field === 'hp-filter-keywords')?.text || ''}>
-						<DynamicList id="hp-filter-keywords" bind:values={filter.keywords} bind:draft={keywordDraft} disabled={locked} spellcheck="false" autocomplete="off" aria-describedby="hp-filter-keywords-help" />
-					</Field>
+					<SettingRow id="hp-filter-keywords" label={t('Keywords')} description={t('Regular expressions are allowed, for example %s or %s. Use plain patterns: \\d, \\b and (?…) are not supported.', '到期|剩余', '^HK')} error={errors.find(e => e.field === 'hp-filter-keywords')?.text || ''}>
+						<DynamicList id="hp-filter-keywords" bind:values={filter.keywords} bind:draft={keywordDraft} disabled={locked} spellcheck="false" autocomplete="off" aria-describedby="hp-filter-keywords-description" />
+					</SettingRow>
 					{#if subscribed.length}<p class="hp-note" data-hp-filter-preview>{t('With these settings, %d of the %d current subscription nodes would be skipped.', skipped, subscribed.length)}</p>{/if}
 				{/if}
 				<Disclosure title={t('Advanced')}>
-					<Field id="hp-filter-ua" label="User-Agent" help={t('Some providers return different formats depending on the client name.')}>
-						<Input id="hp-filter-ua" bind:value={filter.userAgent} disabled={locked} placeholder="Wget/1.21 (HomeProxy, like v2rayN)" spellcheck="false" autocomplete="off" aria-describedby="hp-filter-ua-help" />
-					</Field>
+					<SettingRow id="hp-filter-ua" label="User-Agent" description={t('Some providers return different formats depending on the client name.')}>
+						<Input id="hp-filter-ua" bind:value={filter.userAgent} disabled={locked} placeholder="Wget/1.21 (HomeProxy, like v2rayN)" spellcheck="false" autocomplete="off" aria-describedby="hp-filter-ua-description" />
+					</SettingRow>
 				</Disclosure>
 				<FormActions busy={saving} disabled={locked || !dirty} description={t('Takes effect at the next subscription update.')} />
 			</form>

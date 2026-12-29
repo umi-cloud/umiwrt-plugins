@@ -3,6 +3,7 @@
 	import { t, errorText, useEditor, Card, Field, DynamicList, Feedback, FormActions } from '@sight/sdk';
 	import { DOMAIN_LISTS } from './constants.js';
 	import { collectDomains, validDomains } from './resources.js';
+	import { onDiscard } from './draft.svelte.js';
 
 	/* 自定义域名（强制走代理 / 强制直连）：存在文件里，保存即写入并重载服务，不走暂存；自定义分流模式下不生效，页面不显示。
 	   active 为分区可见，首次可见时读取。 */
@@ -14,6 +15,7 @@
 	let drafts = $state({ proxy_list: '', direct_list: '' });
 	const dirty = $derived(!!lists && (JSON.stringify(lists) !== JSON.stringify(base) || DOMAIN_LISTS.some(k => drafts[k].trim())));
 	useEditor(() => ({ dirty, busy }));
+	onDiscard(() => { if (base) lists = JSON.parse(JSON.stringify(base)); drafts = { proxy_list: '', direct_list: '' }; error = ''; });
 
 	async function load() {
 		loadError = '';

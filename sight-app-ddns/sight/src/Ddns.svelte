@@ -1,12 +1,13 @@
 <script>
 	import { onDestroy, tick } from 'svelte';
 	import { t, errorText, client, useEditor, requestLeave, activity, uci, pending, saveFlow, Card, Disclosure, SettingRow, Button, Badge, StatusHero, PageSection, OptionList, LogView, Switch, Drawer, Dialog, Field, Input, Select, RadioGroup, FormActions, ErrorSummary, Feedback } from '@sight/sdk';
-	import { createDdns, entryState, addressMatch, nextCheck, registeredList, FEATURED, UNITS } from './service.js';
+	import { createDdns, entryState, addressMatch, nextCheck, registeredList, uniqueSectionName, FEATURED, UNITS } from './service.js';
 
 	/* 任务导向：「我的域名是否指向家里」为主；新增按「选服务商 → 填域名与凭据」两步，底层选项收进高级 */
 	const svc = createDdns(client, uci);
 	let data = $state(undefined);   // undefined 加载中；null 未安装
 	let error = $state('');
+	let drawerError = $state('');
 	let notice = $state(null);
 	let editing = $state(null);
 	let baseline = $state('');
@@ -16,6 +17,10 @@
 	let needs = $state(ALL_FIELDS);
 	let errors = $state([]);
 	let errorSummary = $state();
+	let publicOpen = $state(false);
+	let advancedOpen = $state(false);
+	const PUBLIC_FIELDS = new Set(['ddns-ip-url']);
+	const ADVANCED_FIELDS = new Set(['ddns-name', 'ddns-lookup', 'ddns-dns', 'ddns-check', 'ddns-force']);
 	let busy = $state(false);
 	let running = $state('');       // 正在执行即时操作的条目名或 'service'
 	let deleting = $state(null);
@@ -24,8 +29,8 @@
 	const locked = $derived(busy || activity.busy);
 	const dirty = $derived(!!editing && JSON.stringify(editing) !== baseline);
 	useEditor(() => ({ dirty, busy: busy || !!running }));
-	let alive = true, version = 0;
-	onDestroy(() => { alive = false; version++; });
+	let alive = true, version = 0, logVersion = 0;
+	onDestroy(() => { alive = false; version++; logVersion++; });
 
 	async function load() {
 		const request = ++version;
@@ -47,15 +52,15 @@
 		}
 	}
 	const matchOf = s => addressMatch(current[s.name]?.ip, s.status?.ip);
-	$effect(() => { pending.version; editing = null; errors = []; load(); });
+	$effect(() => { pending.version; editing = null; errors = []; drawerError = ''; load(); });
 
 	const isExample = s => /(^|\.)example\.(com|org|net)$/i.test(s.domain || '');
 	const STATES = {
 		off: ['neutral', 'Off'], paused: ['neutral', 'Paused'], synced: ['success', 'Up to date'],
 		running: ['info', 'Updating'], waiting: ['neutral', 'Waiting for first update'], unknown: ['neutral', 'Unknown'],
-		outdated: ['neutral', 'Out of date'],
+		outdated: ['warning', 'Out of date'],
 	};
-	const MATCHES = { match: ['success', 'Matches'], mismatch: ['neutral', 'Differs'], unknown: ['neutral', 'Unknown'] };
+	const MATCHES = { match: ['success', 'Address matches'], mismatch: ['warning', 'Differs'], unknown: ['neutral', 'Unknown'] };
 	const sourceText = e => e.ipSource === 'web' ? t('Detected from the internet') : e.ipSource === 'other' ? t('Other source: %s', e.ipSourceRaw) : t('Address of %s', e.network.toUpperCase());
 	const summary = $derived.by(() => {
 		if (!data) return '';
@@ -71,38 +76,48 @@
 		return q ? list.filter(p => p.includes(q)) : [...featured, ...list.filter(p => !featured.includes(p))];
 	});
 
-	/* 服务商所需字段按最后一次选择为准；读取失败时按全部字段显示，不阻塞填写 */
+	/* 服务商所需字段按最后一次选择为准；切到不支持 IPv6 的服务商时复位 ipv6，读取失败按全部显示 */
 	let needsVersion = 0;
 	async function refreshNeeds(provider) {
 		const request = ++needsVersion;
 		needs = ALL_FIELDS;
-		try { const r = await svc.providerInfo(provider); if (alive && request === needsVersion) needs = r; }
-		catch { if (alive && request === needsVersion) needs = ALL_FIELDS; }
+		try {
+			const r = await svc.providerInfo(provider);
+			if (alive && request === needsVersion) {
+				needs = r;
+				if (!r.ipv6 && editing?.ipv6) editing.ipv6 = false;
+			}
+		} catch { if (alive && request === needsVersion) needs = ALL_FIELDS; }
 	}
 	async function openNew() {
 		if (!await requestLeave() || !alive || locked) return;
 		editing = {
-			id: '', name: '', enabled: true, ipv6: false, provider: '', updateUrl: '', domain: '', lookupHost: '', username: '', password: '',
+			id: '', name: '', enabled: true, ipv6: false, provider: '', updateUrl: '', updateScript: '', domain: '', lookupHost: '', username: '', password: '',
 			network: data.networks.includes('wan') ? 'wan' : (data.networks[0] || ''), ipSource: 'network', ipSourceRaw: 'network', ipUrl: '',
 			checkInterval: '', checkUnit: 'minutes', forceInterval: '', forceUnit: 'hours', https: false, insecure: false, cacert: '', dnsServer: '', status: null,
 		};
-		baseline = JSON.stringify(editing); errors = []; step = 'provider'; providerQuery = '';
+		baseline = JSON.stringify(editing); errors = []; drawerError = ''; publicOpen = false; advancedOpen = false; step = 'provider'; providerQuery = '';
 	}
 	async function edit(s) {
 		if (!await requestLeave() || !alive || locked) return;
-		editing = { ...s }; baseline = JSON.stringify(editing); errors = []; step = 'details';
+		editing = { ...s }; baseline = JSON.stringify(editing); errors = []; drawerError = ''; publicOpen = false; advancedOpen = false; step = 'details';
 		refreshNeeds(s.provider);
 	}
 	function pick(provider) {
 		editing.provider = provider;
-		/* 名称默认取自域名，此处先按服务商预填，保存前可修改 */
-		if (!editing.id && !editing.name) editing.name = provider === 'custom' ? 'custom' : provider.replace(/[^a-zA-Z0-9]+/g, '_').replace(/_+$/, '');
+		/* 名称按服务商预填并自动避开已有条目名与保留段名 global，保存前可修改 */
+		if (!editing.id && !editing.name) editing.name = uniqueSectionName(provider, data.services.map(s => s.name));
 		refreshNeeds(provider);
 		step = 'details';
 	}
+	function onFamilyChange(v6) {
+		if (!editing || editing.id || editing.ipSource !== 'network') return;
+		if (v6 && editing.network === 'wan' && data.networks.includes('wan6')) editing.network = 'wan6';
+		else if (!v6 && editing.network === 'wan6' && data.networks.includes('wan')) editing.network = 'wan';
+	}
 	async function cancelEdit() {
 		if (!await requestLeave() || !alive || locked) return;
-		editing = null; errors = [];
+		editing = null; errors = []; drawerError = '';
 	}
 	const fields = {
 		'Name must be 1-32 letters, digits or underscores': 'ddns-name', 'A DDNS entry with this name already exists': 'ddns-name',
@@ -111,13 +126,13 @@
 		'Forced update interval must be 0 or not shorter than the check interval': 'ddns-force', 'Invalid DNS server': 'ddns-dns',
 	};
 	const fieldError = id => errors.find(e => e.field === id)?.text || '';
-	/* form：错误进表单摘要并聚焦，成功后关闭编辑；否则错误显示在页面顶部 */
-	async function write(action, form = false) {
+	/* form：错误进表单摘要并聚焦，成功后关闭编辑；onDone 在带回滚应用前执行，避免弹窗遮挡 ApplyBar */
+	async function write(action, form = false, onDone = null) {
 		if (locked) return false;
 		return saveFlow(action, {
-			busy: on => { busy = on; if (on) error = ''; },
-			fail: async e => { const text = errorText(e); if (form) { errors = [{ text }]; await tick(); errorSummary?.focus(); } else error = text; },
-			done: async () => { if (form) { editing = null; errors = []; } await load(); },
+			busy: on => { busy = on; if (on) { error = ''; drawerError = ''; } },
+			fail: async e => { const text = errorText(e); if (form) { errors = [{ text }]; await tick(); errorSummary?.focus(); } else if (editing) drawerError = text; else error = text; },
+			done: async () => { if (form) { editing = null; errors = []; drawerError = ''; } await onDone?.(); await load(); },
 			alive: () => alive,
 		});
 	}
@@ -125,34 +140,37 @@
 		e.preventDefault();
 		if (!editing || locked) return;
 		errors = svc.validate(editing, data.services.map(s => s.name)).map(message => ({ text: t(message), field: fields[message] }));
-		if (errors.length) { await tick(); errorSummary?.focus(); return; }
+		if (errors.length) {
+			if (errors.some(err => PUBLIC_FIELDS.has(err.field))) publicOpen = true;
+			if (errors.some(err => ADVANCED_FIELDS.has(err.field))) advancedOpen = true;
+			await tick(); errorSummary?.focus(); return;
+		}
 		const submitted = { ...editing };
 		await write(() => svc.save(submitted), true);
 	}
 	async function remove() {
 		if (!deleting || locked) return;
 		const id = deleting.id;
-		editing = null;
-		await write(() => svc.remove(id));
-		if (alive) deleting = null;
+		await write(() => svc.remove(id), false, () => { deleting = null; editing = null; });
 	}
 	/* 即时操作：执行后回读状态，说明实际结果 */
 	async function immediate(key, action, done) {
-		if (running) return;
+		if (running || locked) return;
 		running = key; notice = null;
 		try { await action(); if (alive) notice = { tone: 'success', text: done }; }
 		catch (e) { if (alive) notice = { tone: 'error', text: errorText(e) }; }
 		finally { if (alive) { running = ''; await load(); } }
 	}
 	async function openLog(s) {
+		const req = ++logVersion;
 		logView = { name: s.name, text: '', error: '', loading: true };
-		try { const text = await svc.log(s.name); if (alive && logView?.name === s.name) logView = { name: s.name, text, error: '', loading: false }; }
-		catch (e) { if (alive && logView?.name === s.name) logView = { name: s.name, text: '', error: errorText(e), loading: false }; }
+		try { const text = await svc.log(s.name); if (alive && req === logVersion && logView?.name === s.name) logView = { name: s.name, text, error: '', loading: false }; }
+		catch (e) { if (alive && req === logVersion && logView?.name === s.name) logView = { name: s.name, text: '', error: errorText(e), loading: false }; }
 	}
 </script>
 
 <Dialog open={!!deleting} tone="danger" busy={locked} title={t('Delete %s?', deleting?.domain || deleting?.name || '')} confirmLabel={t('Delete')} cancelLabel={t('Cancel')}
-	onconfirm={remove} onclose={() => { if (!busy) deleting = null; }}>
+	onconfirm={remove} onclose={() => { if (!locked) deleting = null; }}>
 	{t('The router stops updating this domain. The record at the provider is not deleted.')}
 </Dialog>
 <Drawer open={!!logView} title={t('Log: %s', logView?.name || '')} onclose={() => logView = null}>
@@ -170,10 +188,10 @@
 	<Feedback tone="info" message={t('The DDNS service is not available on this device. Reinstall sight-app-ddns.')} />
 {:else if data}
 	<div class="stack">
-		<Card icon="dns">
+		<Card>
 			<StatusHero data-state={data.enabled ? 'on' : 'off'} icon="dns" tone={data.enabled ? 'success' : 'muted'} title={t('Automatic updates')} status={summary}>
 				{#snippet actions()}
-					<Switch checked={data.enabled} disabled={!!running} aria-label={t('Automatic updates')}
+					<Switch checked={data.enabled} disabled={locked || !!running} aria-label={t('Automatic updates')}
 						onchange={on => immediate('service', () => svc.toggleService(on), on ? t('Automatic updates turned on') : t('Automatic updates turned off'))} />
 				{/snippet}
 			</StatusHero>
@@ -188,7 +206,7 @@
 				<Card><Feedback tone="empty" message={t('Add a domain to keep it pointing at your home network when your public address changes.')} compact /></Card>
 			{:else}
 				<!-- 出厂自带的示例条目不会生效，容易被当成真实域名 -->
-				{#if data.services.some(isExample)}<Feedback tone="info" message={t('Entries for example.com are factory samples and do nothing. Edit them to use your own domain, or delete them.')} compact />{/if}
+				{#if data.services.some(isExample)}<Feedback tone="info" message={t('Entries for example.com are factory samples and do nothing. Edit them to use your own domain, or delete them.')} />{/if}
 				<div class="domains">
 					{#each data.services as s (s.id)}
 						{@const match = matchOf(s)}
@@ -201,24 +219,24 @@
 									<div class="domain-head">
 										<div class="domain-title">
 											<strong>{s.domain || s.name}</strong>
-											<span class="muted">{s.provider === 'custom' ? t('Custom provider') : s.provider}{s.ipv6 ? ' · IPv6' : ''}</span>
+											<span class="muted">{s.provider === 'custom' ? t('Custom provider') : s.provider === 'script' ? t('Custom script') : s.provider}{s.ipv6 ? ' · IPv6' : ''}</span>
 										</div>
 										<Badge tone={STATES[state][0]}>{t(STATES[state][1])}</Badge>
 									</div>
 									<dl class="facts">
-										<div><dt>{t('Current public address')}</dt><dd class="mono" data-current>{here?.ip || (here?.loading ? t('Detecting…') : '-')}</dd></div>
+										<div><dt>{t('Current public address')}</dt><dd class:mono={!!here?.ip} class:warn={!!here?.error} data-current>{here?.ip || (here?.loading ? t('Detecting…') : here?.error ? t('Detection failed') : '-')}</dd></div>
 										<div><dt>{t('Domain points to')}</dt><dd class="points"><span class="mono">{registeredList(s.status?.ip).join(', ') || '-'}</span>
 											{#if s.enabled}<Badge tone={MATCHES[match][0]} data-match={match}>{t(MATCHES[match][1])}</Badge>{/if}</dd></div>
-										<div><dt>{t('Last update')}</dt><dd>{s.status?.last_update || t('Never')}</dd></div>
+										<div><dt>{t('Last update')}</dt><dd>{s.status?.last_update || t('Never updated')}</dd></div>
 										<div><dt>{t('Next check')}</dt><dd data-next>{next.text ? t(next.text) : (next.value || '-')}</dd></div>
 									</dl>
 								</div>
 								<div class="domain-actions">
-									<Button size="compact" disabled={!!running || state === 'off' || state === 'paused'}
+									<Button size="compact" disabled={locked || !!running || state === 'off' || state === 'paused'}
 										title={state === 'paused' ? t('Turn on automatic updates first') : state === 'off' ? t('This domain is turned off') : undefined}
 										onclick={() => immediate(s.name, () => svc.run(s.name, 'start'), t('Update started for %s', s.domain || s.name))}>{running === s.name ? t('Updating…') : t('Update now')}</Button>
 									{#if s.status?.pid}
-										<Button size="compact" disabled={!!running} onclick={() => immediate(`${s.name}:stop`, () => svc.run(s.name, 'stop'), t('Stopped updating %s. It resumes after a restart or a configuration change.', s.domain || s.name))}>{running === `${s.name}:stop` ? t('Stopping…') : t('Stop')}</Button>
+										<Button size="compact" disabled={locked || !!running} onclick={() => immediate(`${s.name}:stop`, () => svc.run(s.name, 'stop'), t('Stopped updating %s. It resumes after a restart or a configuration change.', s.domain || s.name))}>{running === `${s.name}:stop` ? t('Stopping…') : t('Stop')}</Button>
 									{/if}
 									<Button size="compact" disabled={locked} onclick={() => edit(s)}>{t('Edit')}</Button>
 									<Button size="compact" variant="ghost" onclick={() => openLog(s)}>{t('Log')}</Button>
@@ -230,7 +248,7 @@
 			{/if}
 		</PageSection>
 
-		<Drawer error={error || (notice?.tone === 'error' ? notice.text : '')} open={!!editing} title={editing?.id ? (editing.domain || editing.name) : step === 'provider' ? t('Choose a provider') : t('Add domain')} onclose={cancelEdit}>
+		<Drawer error={drawerError} open={!!editing} title={editing?.id ? (editing.domain || editing.name) : step === 'provider' ? t('Choose a provider') : t('Add domain')} onclose={cancelEdit}>
 			{#if editing && step === 'provider'}
 				<div class="picker">
 					<Input type="search" bind:value={providerQuery} placeholder={t('Search providers')} aria-label={t('Search providers')} />
@@ -253,9 +271,12 @@
 				<form class="form" onsubmit={save} aria-label={t('DDNS entry')}>
 					<ErrorSummary {errors} bind:this={errorSummary} />
 					<div class="chosen">
-						<span><span class="muted">{t('Provider')}</span> <strong>{editing.provider === 'custom' ? t('Custom update URL') : editing.provider}</strong></span>
+						<span><span class="muted">{t('Provider')}</span> <strong>{editing.provider === 'custom' ? t('Custom update URL') : editing.provider === 'script' ? t('Custom script') : editing.provider}</strong></span>
 						<Button size="compact" variant="ghost" disabled={locked} onclick={() => { step = 'provider'; providerQuery = ''; }}>{t('Change')}</Button>
 					</div>
+					{#if editing.provider === 'script'}
+						<p class="hint">{t('This entry uses a custom update script (%s). It is kept unchanged unless you choose another provider.', editing.updateScript)}</p>
+					{/if}
 					<Field id="ddns-domain" label={t('Domain')} help={t('The name that should point to your home, for example home.example.com')} error={fieldError('ddns-domain')}>
 						<Input id="ddns-domain" name="ddnsDomain" bind:value={editing.domain} disabled={locked} placeholder="home.example.com" spellcheck="false" autocomplete="off" aria-invalid={!!fieldError('ddns-domain')} aria-describedby={fieldError('ddns-domain') ? 'ddns-domain-help ddns-domain-error' : 'ddns-domain-help'} />
 					</Field>
@@ -274,10 +295,10 @@
 							<Input id="ddns-password" name="ddnsPassword" type="password" bind:value={editing.password} disabled={locked} autocomplete="new-password" />
 						</Field>
 					{/if}
-					<Disclosure title={t('Public address')} description={sourceText(editing)}>
+					<Disclosure title={t('Public address')} description={sourceText(editing)} bind:open={publicOpen}>
 						<div class="advanced">
 							{#if needs.ipv6}
-								<RadioGroup name="ddns-family" label={t('Address family')} bind:value={editing.ipv6} disabled={locked} options={[{ value: false, label: 'IPv4' }, { value: true, label: 'IPv6' }]} />
+								<RadioGroup name="ddns-family" label={t('Address family')} bind:value={editing.ipv6} disabled={locked} onchange={onFamilyChange} options={[{ value: false, label: 'IPv4' }, { value: true, label: 'IPv6' }]} />
 							{/if}
 							<div class="source">
 								<RadioGroup name="ddns-source" label={t('Get the public address from')} bind:value={editing.ipSource} disabled={locked}
@@ -300,7 +321,7 @@
 							{/if}
 						</div>
 					</Disclosure>
-					<Disclosure title={t('Advanced')} description={t('Entry name, checking schedule, HTTPS and DNS')}>
+					<Disclosure title={t('Advanced')} description={t('Entry name, checking schedule, HTTPS and DNS')} bind:open={advancedOpen}>
 						<div class="advanced">
 							{#if !editing.id}
 								<Field id="ddns-name" label={t('Entry name')} help={t('Letters, digits and underscores')} error={fieldError('ddns-name')}>
@@ -347,7 +368,9 @@
 	.domain-title strong { font-size: var(--fs-lg); color: var(--heading-color); overflow-wrap: anywhere; }
 	.facts { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-3); margin: 0; }
 	.facts dt { font-size: var(--fs-xs); color: var(--text-muted); }
-	.facts dd { margin: 2px 0 0; font-size: var(--fs-sm); color: var(--default); overflow-wrap: anywhere; }
+	.facts dd { margin: 2px 0 0; font-size: var(--fs-sm); color: var(--default); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+	.facts dd.warn { color: var(--status-warning-text); }
+	@media (max-width: 480px) { .facts { grid-template-columns: 1fr; } }
 	.points { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1) var(--sp-2); }
 	.source { display: flex; flex-direction: column; gap: var(--sp-2); }
 	.hint { margin: 0; font-size: var(--fs-sm); line-height: var(--lh-body); color: var(--text-muted); }

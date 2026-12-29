@@ -40,7 +40,7 @@ scan() {
 	urls="$urls
 $url"
 	if [ "$enabled" = 1 ]; then on=1
-	elif printf '%s\n' "$UPSTREAM" | grep -qxF "$url"; then drop="$drop $1"
+	elif printf '%s\n' "$UPSTREAM" | grep -qxF -- "$url"; then drop="$drop $1"
 	fi
 }
 config_load $pkg
@@ -49,7 +49,7 @@ config_foreach scan file_url
 for s in $drop; do uci delete $pkg.$s; done
 
 add() {
-	printf '%s\n' "$urls" | grep -qxF "$2" && return
+	printf '%s\n' "$urls" | grep -qxF -- "$2" && return
 	local s
 	s=$(uci add $pkg file_url)
 	uci set $pkg.$s.name="$1"

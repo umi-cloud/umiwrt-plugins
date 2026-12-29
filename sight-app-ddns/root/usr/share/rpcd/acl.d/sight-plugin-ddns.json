@@ -11,12 +11,6 @@
 				]
 			},
 			"file": {
-				"/usr/lib/ddns/dynamic_dns_lucihelper.sh -S * -- start": [
-					"exec"
-				],
-				"/usr/lib/ddns/dynamic_dns_lucihelper.sh -S * -- stop": [
-					"exec"
-				],
 				"/usr/share/ddns/default": [
 					"list"
 				],
@@ -25,10 +19,19 @@
 				]
 			},
 			"uci": [
-				"ddns"
+				"ddns",
+				"network"
 			]
 		},
 		"write": {
+			"ubus": {
+				"sight": [
+					"setInitAction"
+				],
+				"sight.ddns": [
+					"service_action"
+				]
+			},
 			"uci": [
 				"ddns"
 			]

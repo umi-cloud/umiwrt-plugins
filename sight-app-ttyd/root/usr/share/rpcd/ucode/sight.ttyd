@@ -1,78 +1,145 @@
 // 路由器终端（对象 sight.ttyd）：按需启动一次性的 ttyd 会话，进入 root 的登录环境。
-// 会话只监听 LAN 侧地址、路径是一次性的随机串、只接受一个连接（--once），60 秒内没人连上即结束；
-// 启动与监控由 sight-ttyd-session 在后台完成。做法与 sight-app-docker 的容器终端一致，失败按 docs/rpc.md 用状态码。
+// 会话只监听 LAN 侧地址，ttyd 仅暴露公开会话 ID 路径并启用 --url-arg，一次性 128 位令牌存于 0600 文件中，
+// 由 sight-ttyd-login 校验并原子销毁后再 exec login -f root，避免凭据出现在 /proc/<pid>/cmdline。
+// 启动与监控由 sight-ttyd-session 在后台完成。失败按 docs/rpc.md 用状态码。
 
 'use strict';
 
 import * as fs from 'fs';
 import { cursor } from 'uci';
 import { connect } from 'ubus';
-import { STATUS, fail } from 'sight.rpc';
+import { STATUS, fail, read_json, ensure_run_dir, task_alive, task_lock, task_unlock } from 'sight.rpc';
 
-const DIR = '/tmp/sight-ttyd';
+const DIR = '/var/run/sight-ttyd';
 const RUNNER = '/usr/libexec/sight-ttyd-session';
 const TTYD = '/usr/bin/ttyd';
 /* 端口段与容器终端（7682 起）错开 */
 const PORT_FIRST = 7782, PORT_COUNT = 100;
+const MAX_SESSIONS = 8;
 const SPAWN_GRACE = 30, CONNECT_TIMEOUT = 60;
 const ID = /^[a-f0-9]{16}$/;
 
 let bus = null;
 
-function read_json(path) {
-	const s = fs.readfile(path);
-	if (!s) return null;
-	try { return json(s); } catch { return null; }
-}
 function write_json(path, value) {
-	fs.writefile(path + '.tmp', sprintf('%J', value));
-	return fs.rename(path + '.tmp', path);
+	const tmp = path + '.tmp';
+	if (!fs.writefile(tmp, sprintf('%J', value))) return false;
+	return !!fs.rename(tmp, path);
 }
-/* 会话文件含一次性路径，目录只给 root */
-function private_dir(path) {
-	fs.mkdir(path, 0700);
-	fs.chmod(path, 0700);
+function write_secret(path, token) {
+	const tmp = path + '.tmp';
+	const f = fs.open(tmp, 'w', 0o600);
+	if (!f) return false;
+	const ok = f.write(token + '\n') != null && f.flush() === true && f.close() === true;
+	if (!ok) { fs.unlink(tmp); return false; }
+	return !!fs.rename(tmp, path);
 }
 function random_hex(bytes) {
 	const raw = fs.readfile('/dev/urandom', bytes);
 	return length(raw) == bytes ? hexenc(raw) : null;
 }
 
-/* 可绑定的本机地址：所属防火墙区域放行入站且不做地址伪装的接口地址，另加回环 */
+/* 私网/本地地址：RFC1918 IPv4、IPv6 ULA（fc00::/7）、链路本地（fe80::/10）与回环 */
+function is_local_ip(addr) {
+	if (type(addr) != 'string') return false;
+	if (match(addr, /^(10\.|192\.168\.|127\.|172\.(1[6-9]|2[0-9]|3[01])\.)/)) return true;
+	const low = lc(addr);
+	return low == '::1' || !!match(low, /^(fc|fd)[0-9a-f]{2}:|^fe[89ab][0-9a-f]:/);
+}
+
+/* 可绑定的本机地址：放行非 WAN 且允许入站的区域（兼容旁路由 lan 开 masq=1 与无防火墙 Dumb AP），另加回环 */
 function lan_addresses() {
 	const ctx = cursor();
+	let default_input = 'REJECT';
+	ctx.foreach('firewall', 'defaults', (d) => {
+		if (d.input) default_input = d.input;
+	});
 	const nets = {};
+	let zone_count = 0;
 	ctx.foreach('firewall', 'zone', (z) => {
-		if (z.input != 'ACCEPT' || z.masq == '1') return;
-		for (let n in (type(z.network) == 'array' ? z.network : split(z.network || '', /\s+/)))
-			if (n) nets[n] = true;
+		zone_count++;
+		const name = z.name || '';
+		if (match(lc(name), /^wan([0-9_.-]|$)/)) return;
+		if ((z.input || default_input) != 'ACCEPT') return;
+		const list = type(z.network) == 'array' ? z.network : split(z.network || '', /\s+/);
+		if (!length(list) && name) push(list, name);
+		const masq = z.masq == '1';
+		for (let n in list) {
+			if (!n || match(lc(n), /^wan([0-9_.-]|$)/)) continue;
+			nets[n] = nets[n] ? { masq: nets[n].masq && masq } : { masq };
+		}
 	});
 	ctx.unload();
+
 	bus ??= connect();
 	const dump = bus?.call('network.interface', 'dump')?.interface || [];
-	const out = { v4: [], all: { '127.0.0.1': true, '::1': true }, lan: null };
+	const out = { v4: [], v6: [], all: { '127.0.0.1': true, '::1': true }, lan: null, lan6: null };
+	const add_v4 = (iface, addr) => {
+		push(out.v4, addr);
+		out.all[addr] = true;
+		if (iface == 'lan') out.lan ??= addr;
+	};
+	const add_v6 = (iface, addr) => {
+		const low = lc(addr);
+		push(out.v6, addr);
+		out.all[addr] = true;
+		out.all[low] = true;
+		if (iface == 'lan') out.lan6 ??= addr;
+	};
+
 	for (let i in dump) {
-		if (!nets[i.interface] || !i.up) continue;
-		for (let a in i['ipv4-address'] || []) {
-			push(out.v4, a.address);
-			out.all[a.address] = true;
-			if (i.interface == 'lan') out.lan ??= a.address;
+		if (!i.up) continue;
+		const iface = i.interface || '';
+		let local_only = false;
+		if (zone_count > 0) {
+			if (!nets[iface]) continue;
+			local_only = nets[iface].masq;
+		} else {
+			if (match(lc(iface), /^wan([0-9_.-]|$)/)) continue;
+			local_only = iface != 'lan';
 		}
-		for (let a in i['ipv6-address'] || []) out.all[a.address] = true;
-		for (let p in i['ipv6-prefix-assignment'] || []) if (p['local-address']?.address) out.all[p['local-address'].address] = true;
+		for (let a in i['ipv4-address'] || [])
+			if (!local_only || is_local_ip(a.address)) add_v4(iface, a.address);
+		for (let a in i['ipv6-address'] || [])
+			if (!local_only || is_local_ip(a.address)) add_v6(iface, a.address);
+		for (let p in i['ipv6-prefix-assignment'] || [])
+			if (p['local-address']?.address && (!local_only || is_local_ip(p['local-address'].address)))
+				add_v6(iface, p['local-address'].address);
 	}
 	return out;
 }
 
-/* 浏览器访问 Sight 用的地址：是 LAN 侧地址就绑定它；是主机名则绑定 lan 的 IPv4；其它（如 WAN 地址）拒绝 */
+/* 浏览器访问 Sight 用的地址：是 LAN 侧地址就绑定它；是主机名则按 LAN IPv4 → 其余 IPv4 → LAN IPv6 → 其余 IPv6 绑定 */
 function bind_address(host) {
 	if (type(host) != 'string' || length(host) > 255) return null;
 	host = trim(host, '[]');
 	const lan = lan_addresses();
-	if (lan.all[host]) return host;
+	if (lan.all[host] || lan.all[lc(host)]) return host;
 	if (match(host, /^[0-9.]+$/) || index(host, ':') >= 0) return null;
 	if (!match(host, /^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$/)) return null;
-	return lan.lan ?? lan.v4[0];
+	return lan.lan ?? lan.v4[0] ?? lan.lan6 ?? lan.v6[0];
+}
+
+/* 查找路由器 HTTPS 证书：优先 uhttpd（main 或启用了 listen_https 的实例），再兜底默认路径与 nginx */
+function find_tls_cert() {
+	const candidates = [];
+	const ctx = cursor();
+	const main_c = ctx.get('uhttpd', 'main', 'cert'), main_k = ctx.get('uhttpd', 'main', 'key');
+	if (main_c && main_k) push(candidates, [main_c, main_k]);
+	ctx.foreach('uhttpd', 'uhttpd', (s) => {
+		if (s['.name'] == 'main' || !s.listen_https) return;
+		if (s.cert && s.key) push(candidates, [s.cert, s.key]);
+	});
+	ctx.foreach('nginx', 'server', (s) => {
+		if (s.ssl_certificate && s.ssl_certificate_key)
+			push(candidates, [s.ssl_certificate, s.ssl_certificate_key]);
+	});
+	ctx.unload();
+	push(candidates, ['/etc/uhttpd.crt', '/etc/uhttpd.key']);
+	push(candidates, ['/etc/nginx/conf.d/_lan.crt', '/etc/nginx/conf.d/_lan.key']);
+	for (let pair in candidates)
+		if (fs.access(pair[0], 'r') && fs.access(pair[1], 'r')) return { cert: pair[0], key: pair[1] };
+	return null;
 }
 
 function used_ports() {
@@ -85,34 +152,66 @@ function used_ports() {
 	return used;
 }
 
-/* 会话文件；runner 已退出（或启动失败）的会话视为结束 */
+function session_alive(s) {
+	if (!s || s.state == 'ended') return false;
+	const dt = time() - (s.created ?? 0);
+	return s.pid ? task_alive(s.pid, TTYD) : (dt >= -5 && dt < SPAWN_GRACE);
+}
+
+/* 会话文件；runner 已退出（或启动失败）的会话落盘标记为结束并清理令牌，避免端口池泄漏 */
 function session(id) {
-	const s = read_json(`${DIR}/${id}.json`) || read_json(`${DIR}/queue/${id}.json`);
+	const disk_path = `${DIR}/${id}.json`;
+	const from_disk = read_json(disk_path);
+	const s = from_disk || read_json(`${DIR}/queue/${id}.json`);
 	if (!s) return null;
-	if (s.state != 'ended') {
-		const alive = s.pid ? fs.access(`/proc/${s.pid}`) : time() - s.created < SPAWN_GRACE;
-		if (!alive) { s.state = 'ended'; s.reason ??= 'failed'; }
+	if (s.state != 'ended' && !session_alive(s)) {
+		s.state = 'ended';
+		s.ended ??= time();
+		s.reason ??= 'failed';
+		fs.unlink(`${DIR}/${id}.token`);
+		if (from_disk) write_json(disk_path, s);
 	}
 	return s;
 }
-/* 给页面的会话：一次性路径只在启动时返回 */
-function public_session(s, secret) {
+/* 给页面的会话：一次性令牌只在启动时随 path 返回 */
+function public_session(s, token) {
 	const out = { id: s.id, port: s.port, tls: s.tls, state: s.state ?? 'starting', connected: s.connected || null, created: s.created, reason: s.reason || null, timeout: CONNECT_TIMEOUT };
-	if (secret) out.path = s.base + '/';
+	if (token) out.path = s.base + '/?arg=' + token;
 	return out;
 }
-/* 只结束自己启动的 ttyd：核对进程命令行里的一次性路径 */
+/* 只结束自己启动的 ttyd：核对进程命令行里的会话路径；进程已退出视为成功 */
 function kill_session(s) {
-	if (!s?.pid) return false;
+	if (!s?.pid) return true;
+	if (!task_alive(s.pid, TTYD)) return true;
 	const cmdline = fs.readfile(`/proc/${s.pid}/cmdline`) || '';
 	if (index(cmdline, TTYD + '\0') != 0 || index(cmdline, '\0' + s.base + '\0') < 0) return false;
-	return system(['kill', '' + s.pid]) == 0;
+	return system(['kill', '' + s.pid]) == 0 || !task_alive(s.pid, TTYD);
 }
-/* 清理一小时前结束的会话文件 */
+/* 清理一小时前结束的会话文件，并回收进程已消失的会话与残留令牌 */
 function prune() {
-	for (let f in fs.glob(DIR + '/*.json')) {
+	const now = time();
+	for (let f in fs.glob(DIR + '/*.json') || []) {
 		const s = read_json(f);
-		if (s?.state == 'ended' && time() - (s.ended ?? s.created) > 3600) fs.unlink(f);
+		if (!s) continue;
+		if (s.state != 'ended' && !session_alive(s)) {
+			s.state = 'ended';
+			s.ended = now;
+			s.reason ??= 'failed';
+			fs.unlink(`${DIR}/${s.id}.token`);
+			write_json(f, s);
+		}
+		if (s.state == 'ended' && now - (s.ended ?? s.created ?? 0) > 3600) {
+			fs.unlink(f);
+			if (s.id) { fs.unlink(`${DIR}/${s.id}.token`); fs.unlink(`${DIR}/${s.id}.stop`); }
+		}
+	}
+	for (let f in fs.glob(DIR + '/queue/*.json') || []) {
+		const s = read_json(f);
+		const dt = s ? now - (s.created ?? 0) : SPAWN_GRACE + 1;
+		if (dt >= SPAWN_GRACE) {
+			fs.unlink(f);
+			if (s?.id) fs.unlink(`${DIR}/${s.id}.token`);
+		}
 	}
 }
 
@@ -121,33 +220,58 @@ const methods = {
 		args: { host: '192.168.1.1', tls: false },
 		call: function(req) {
 			const tls = !!req.args?.tls;
-			if (!fs.access(TTYD, 'x')) return fail(req, STATUS.NOT_SUPPORTED);
+			/* 区分缺少 ttyd（NO_DATA）与缺少 HTTPS 证书（NOT_SUPPORTED） */
+			if (!fs.access(TTYD, 'x')) return fail(req, STATUS.NO_DATA);
 			const bind = bind_address(req.args?.host);
 			if (!bind) return fail(req, STATUS.PERMISSION_DENIED);
 			let cert = null, key = null;
 			if (tls) {
-				const ctx = cursor();
-				cert = ctx.get('uhttpd', 'main', 'cert') || '/etc/uhttpd.crt';
-				key = ctx.get('uhttpd', 'main', 'key') || '/etc/uhttpd.key';
-				ctx.unload();
-				if (!fs.access(cert) || !fs.access(key)) return fail(req, STATUS.NOT_SUPPORTED);
+				const found = find_tls_cert();
+				if (!found) return fail(req, STATUS.NOT_SUPPORTED);
+				cert = found.cert;
+				key = found.key;
 			}
-			private_dir(DIR);
-			private_dir(DIR + '/queue');
-			prune();
+			if (!ensure_run_dir(DIR) || !ensure_run_dir(DIR + '/queue') || !task_lock(DIR, null))
+				return fail(req, STATUS.UNKNOWN_ERROR);
 
-			const used = used_ports();
-			for (let f in fs.glob(DIR + '/*.json')) { const s = read_json(f); if (s?.port && s.state != 'ended') used[s.port] = true; }
-			const free = [];
-			for (let p = PORT_FIRST; p < PORT_FIRST + PORT_COUNT; p++) if (!used[p]) push(free, p);
-			const id = random_hex(8), secret = random_hex(16), pick = random_hex(2);
-			if (!length(free) || !id || !secret || !pick) return fail(req, STATUS.UNKNOWN_ERROR);
-
-			const hostname = trim(fs.readfile('/proc/sys/kernel/hostname') || '') || 'router';
-			const s = { id, name: hostname, port: free[int(pick, 16) % length(free)], bind, base: '/' + secret, tls, cert, key, created: time() };
-			write_json(`${DIR}/queue/${id}.json`, s);
-			system(`${RUNNER} </dev/null >/dev/null 2>&1 &`);
-			return { session: public_session(s, true) };
+			let started = null, secret = null;
+			try {
+				prune();
+				const used = used_ports();
+				let active_count = 0;
+				for (let f in fs.glob(DIR + '/*.json') || []) {
+					const s = read_json(f);
+					if (session_alive(s)) {
+						active_count++;
+						if (s.port) used[s.port] = true;
+					}
+				}
+				for (let f in fs.glob(DIR + '/queue/*.json') || []) {
+					const s = read_json(f);
+					if (s) {
+						active_count++;
+						if (s.port) used[s.port] = true;
+					}
+				}
+				const free = [];
+				for (let p = PORT_FIRST; p < PORT_FIRST + PORT_COUNT; p++) if (!used[p]) push(free, p);
+				const id = random_hex(8), tok = random_hex(16), pick = random_hex(2);
+				if (active_count < MAX_SESSIONS && length(free) && id && tok && pick) {
+					const hostname = trim(fs.readfile('/proc/sys/kernel/hostname') || '') || 'router';
+					const s = { id, name: hostname, port: free[int(pick, 16) % length(free)], bind, base: '/' + id, tls, cert, key, created: time() };
+					if (write_secret(`${DIR}/${id}.token`, tok) && write_json(`${DIR}/queue/${id}.json`, s)) {
+						system(`${RUNNER} </dev/null >/dev/null 2>&1 &`);
+						started = s;
+						secret = tok;
+					} else {
+						fs.unlink(`${DIR}/${id}.token`);
+					}
+				}
+			} catch (e) {
+			}
+			task_unlock(DIR);
+			if (!started) return fail(req, STATUS.UNKNOWN_ERROR);
+			return { session: public_session(started, secret) };
 		}
 	},
 
@@ -169,10 +293,11 @@ const methods = {
 			if (type(id) != 'string' || !match(id, ID)) return fail(req, STATUS.INVALID_ARGUMENT);
 			const s = session(id);
 			if (!s) return fail(req, STATUS.NOT_FOUND);
-			/* 留下标记，后台进程退出时据此记为手动结束 */
+			/* 留下标记并移除令牌；仍在 starting 未写 pid 时由后台进程检测 .stop 自行中止 */
 			if (s.state != 'ended') {
 				fs.writefile(`${DIR}/${id}.stop`, '');
-				if (!kill_session(s)) return fail(req, STATUS.UNKNOWN_ERROR);
+				fs.unlink(`${DIR}/${id}.token`);
+				if (s.pid && !kill_session(s)) return fail(req, STATUS.UNKNOWN_ERROR);
 			}
 			return {};
 		}

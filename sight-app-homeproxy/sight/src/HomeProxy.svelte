@@ -30,7 +30,11 @@
 	let section = $state(sectionOf(route.params.tab));
 	/* 不带 tab 的地址（如从侧栏进入）回到节点分区 */
 	$effect(() => { section = sectionOf(route.params.tab); });
-	async function changeSection(next) { await navigate(next === 'nodes' ? '/homeproxy' : `/homeproxy?tab=${next}`); }
+	async function changeSection(next) {
+		const ok = await navigate(next === 'nodes' ? '/homeproxy' : `/homeproxy?tab=${next}`);
+		if (!ok) section = sectionOf(route.params.tab);
+		return ok;
+	}
 
 	let data = $state(undefined);   // undefined 加载中；null 未安装
 	let error = $state('');
@@ -75,15 +79,17 @@
 	/* 抽屉为模态，页面顶部的错误被遮挡：抽屉里的写入失败经它说明 */
 	const drawerError = $derived(error || (notice?.tone === 'error' ? notice.text : ''));
 
-	/** 配置保存：失败保留输入；成功后重载（草稿与新基线一致即视为已保存），可附成功提示。@returns {Promise<boolean>} */
-	async function write(action, success) {
+	/** 配置保存：失败保留输入；onDone 在带回滚应用前执行（关闭抽屉/弹窗以免遮挡 ApplyBar），确认生效后再提示成功。@returns {Promise<boolean>} */
+	async function write(action, success, { onDone } = {}) {
 		if (locked) return false;
-		return saveFlow(action, {
+		const ok = await saveFlow(action, {
 			busy: on => { saving = on; if (on) { error = ''; notice = null; } },
 			fail: e => { error = errorText(e); },
-			done: async () => { if (success) notice = { tone: 'success', text: success }; await load(); },
+			done: async () => { await onDone?.(); await load(); },
 			alive: () => alive,
 		});
+		if (ok && alive && success && pending.phase === 'confirmed') notice = { tone: 'success', text: success };
+		return ok;
 	}
 	/**
 	 * 即时操作：进行中锁定页面；成功可附提示（文案或由结果算出）；失败默认在顶部提示，quiet 时交给调用方。
@@ -103,15 +109,14 @@
 		} finally { if (alive) running--; }
 	}
 
-	/* 订阅分区的「查看节点」：切到节点分区并按来源筛选 */
+	/* 订阅分区的「查看节点」：确认离开后再切到节点分区并按来源筛选 */
 	let nodeSource = $state('all');
-	function showSource(source) { nodeSource = source; changeSection('nodes'); }
+	async function showSource(source) { if (await changeSection('nodes')) nodeSource = source; }
 	/* 诊断里的「查看日志」：切到维护页对应日志源 */
 	let logName = $state('homeproxy');
 	async function showLog(name) {
-		if (name === 'syslog') { await navigate('/logs'); return; }
-		logName = name;
-		await changeSection('maintenance');
+		if (name === 'syslog') { await navigate('/tools?tab=logs'); return; }
+		if (await changeSection('maintenance')) logName = name;
 	}
 	const panel = $derived(Object.fromEntries(SECTIONS.map((s, i) => [s, { id: `${tabsId}-panel-${i}`, 'aria-labelledby': `${tabsId}-tab-${i}`, role: 'tabpanel', tabindex: '0', hidden: section !== s }])));
 	const shared = $derived({ data, svc, locked, saving, write, run, notify, reload: load });

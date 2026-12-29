@@ -51,7 +51,7 @@
 
 <style>
 	.lead { margin-bottom: var(--sp-3); }
-	.rule-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-3); }
+	.rule-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: var(--sp-3); }
 	.tile {
 		display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); min-width: 0;
 		padding: var(--sp-3) var(--sp-4); background: var(--surface-muted);

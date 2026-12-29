@@ -472,6 +472,17 @@
 	"Start the Compose projects": "启动 Compose 项目",
 	"Applying changes to %d containers…": "正在修改 %d 个容器…",
 	"Applied the changes to %d containers.": "已修改 %d 个容器。",
-	"Run containers on the router: create them (also from a docker run command), edit and open them, limit their logs, see their CPU and memory use, check for and apply image updates, search Docker Hub and download images, use a terminal, run Compose projects, manage images, networks (including LAN addresses with macvlan), volumes and storage, set a registry mirror, and move the data directory to a disk.": "在路由器上运行容器：新建（也可从 docker run 命令导入）、编辑和打开容器，限制日志大小，查看 CPU 与内存占用，检查并更新镜像，搜索 Docker Hub 下载镜像，使用终端，运行 Compose 项目，管理镜像、网络（含 macvlan 局域网地址）、卷与存储空间，设置镜像加速，并把数据目录迁到磁盘上。",
-	"Space": "空间"
+	"Run and manage containers, Compose projects, images, networks and volumes on the router.": "在路由器上运行和管理容器、Compose 项目、镜像、网络与卷。",
+	"No image tags to check": "没有可检查更新的镜像标签",
+	"Container log usage could not be read: %s": "无法读取容器日志占用：%s",
+	"Space": "空间",
+	"Ending…": "正在结束…",
+	"Your browser blocked the new tab. Click “Open the terminal tab again” below.": "浏览器拦截了新标签页，请点击下方「重新打开终端标签页」。",
+	"The terminal failed to start.": "终端启动失败。",
+	"The terminal took too long to start.": "终端启动超时。",
+	"Calculating…": "正在计算…",
+	"Disk usage could not be read: %s": "无法读取磁盘占用：%s",
+	"Show sensitive values": "显示敏感值",
+	"Hide sensitive values": "隐藏敏感值",
+	"Could not update the Docker service": "无法更新 Docker 服务"
 }

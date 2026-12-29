@@ -59,4 +59,4 @@ export const MODE_RESOURCES = {
 export const DOMAIN_LISTS = ['proxy_list', 'direct_list'];
 
 /* sing-box 的编译特性与设备的内核能力（singbox_get_features）：缺少时相应的节点或功能用不了 */
-export const CORE_FEATURES = ['with_quic', 'with_utls', 'with_wireguard', 'hp_has_tproxy', 'hp_has_tun'];
+export const CORE_FEATURES = ['with_quic', 'with_utls', 'with_wireguard', 'hp_has_tproxy', 'hp_has_tun', 'hp_has_ip_full', 'hp_has_dnsmasq_nftset'];

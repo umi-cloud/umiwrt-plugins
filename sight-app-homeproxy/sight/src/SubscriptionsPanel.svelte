@@ -1,10 +1,10 @@
 <script>
-	import { t, useEditor, Card, Field, DynamicList, Button, Table, Dialog, FormActions } from '@sight/sdk';
+	import { t, useEditor, Card, SettingsGroup, SettingRow, DynamicList, Button, Table, Dialog, FormActions } from '@sight/sdk';
 	import { validateSubscriptions } from './service.js';
 	import { nodeGroups, planRemoveGroup, nodeInUse, ORPHAN } from './subscription.js';
 	import { localTime } from './format.js';
 	import { nodesText } from './labels.js';
-	import { createDraft } from './draft.svelte.js';
+	import { createDraft, onDiscard } from './draft.svelte.js';
 	import SubscriptionTools from './SubscriptionTools.svelte';
 
 	/* 订阅分区第一张卡：订阅地址管理、立即更新与上次更新汇总，下方紧接按订阅归组的节点数、状态与快捷操作；
@@ -16,6 +16,7 @@
 	let input = $state(''), error = $state('');
 	const dirty = $derived(draft.dirty || !!input.trim());
 	useEditor(() => ({ dirty }));
+	onDiscard(() => { input = ''; error = ''; });
 
 	async function save(event) {
 		event.preventDefault();
@@ -43,8 +44,7 @@
 		const { plan } = removing;
 		if (!plan.remove.length) { removing = null; return; }
 		const kept = plan.kept.length ? (plan.kept.length === 1 ? t('1 node in use was kept.') : t('%d nodes in use were kept.', plan.kept.length)) : '';
-		await write(() => svc.removeNodes(plan.remove, data), [t('Deleted %s.', nodesText(plan.remove.length)), kept].filter(Boolean).join(' '));
-		removing = null;
+		await write(() => svc.removeNodes(plan.remove, data), [t('Deleted %s.', nodesText(plan.remove.length)), kept].filter(Boolean).join(' '), { onDone: () => { removing = null; } });
 	}
 	/* 没取到节点时脚本保留该订阅原有的节点 */
 	function lastUpdate(r) {
@@ -76,9 +76,11 @@
 	<Card title={t('Subscriptions')} flush>
 		<div class="sub-editor">
 			<form class="hp-form" onsubmit={save} aria-label={t('Subscriptions')}>
-				<Field id="hp-subs" label={t('Subscription addresses')} help={t('Addresses from your provider. Save, then update to fetch nodes.')} {error}>
-					<DynamicList id="hp-subs" bind:values={draft.value} bind:draft={input} disabled={locked} placeholder="https://" aria-describedby={error ? 'hp-subs-help hp-subs-error' : 'hp-subs-help'} />
-				</Field>
+				<SettingsGroup title={t('Subscription addresses')} description={t('Addresses from your provider. Save, then update to fetch nodes.')}>
+					<SettingRow id="hp-subs" label={t('Address')} {error}>
+						<DynamicList id="hp-subs" bind:values={draft.value} bind:draft={input} disabled={locked} placeholder="https://" aria-describedby={error ? 'hp-subs-error' : undefined} />
+					</SettingRow>
+				</SettingsGroup>
 				<FormActions busy={saving} disabled={locked || !dirty} description={data.viaProxy ? t('Updating fetches nodes through the proxy; the service keeps running.') : t('Updating stops the proxy while nodes are fetched, then starts it again.')}>
 					<Button onclick={onupdate} disabled={locked || updating || !data.subscriptions.length || dirty}>{updating ? t('Updating…') : t('Update now')}</Button>
 				</FormActions>
@@ -96,7 +98,7 @@
 </div>
 
 <style>
-	.sub-editor { padding: var(--sp-4) var(--sp-5) var(--sp-5); }
+	.sub-editor { padding: var(--sp-4) var(--sp-5) var(--sp-5); container-type: inline-size; }
 	.status { margin-top: var(--sp-3); }
 	.sub-table { border-top: 1px solid var(--border-subtle); }
 </style>

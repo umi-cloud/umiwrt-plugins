@@ -3,7 +3,7 @@
 /* 镜像引用：[仓库主机[:端口]/]路径[:标签 | @sha256:摘要]，与设备端 sight.docker 的校验一致 */
 const IMAGE_RE = /^([A-Za-z0-9.-]+(:[0-9]+)?\/)?[a-z0-9]+([._-]+[a-z0-9]+)*(\/[a-z0-9]+([._-]+[a-z0-9]+)*)*(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}|@sha256:[a-f0-9]{64})?$/;
 
-export const isImageRef = s => typeof s === 'string' && s.length <= 255 && IMAGE_RE.test(s);
+export const isImageRef = s => typeof s === 'string' && s.length <= 255 && !s.includes('..') && IMAGE_RE.test(s);
 
 /** 纯函数：未写标签的引用补 :latest（与 Docker 拉取时的缺省一致），便于和本地标签比对 */
 export function normalizeImage(ref) {

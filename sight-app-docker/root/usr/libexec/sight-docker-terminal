@@ -1,44 +1,48 @@
 #!/usr/bin/ucode
 'use strict';
 /*
- * 由 sight.docker terminal_start 在后台启动：从 /tmp/sight-docker/terminal/queue/ 认领一个会话（原子改名，
- * 多个同时启动时各取一个），以参数数组启动一次性的 ttyd（--once，只认一个客户端，断开即退出），
- * 命令为 docker exec -it <容器> 进入 shell；客户端在 CONNECT_TIMEOUT 内没有连上则结束 ttyd。
- * 会话状态写回 /tmp/sight-docker/terminal/<容器 ID>.json，页面经 terminal_status 查询。
- * ttyd 只记错误（-d 1）：默认的提示级日志会把一次性路径写进系统日志，且 logd 卡住时会拖住 ttyd 启动。
+ * 由 sight.docker terminal_start 在后台启动：从 /var/run/sight-docker/terminal/queue/ 认领一个会话（按唯一 sid 原子改名），
+ * 启动一次性的 ttyd（--once，只认一个客户端，断开即退出），通过 --url-arg 把令牌传给 sight-docker-exec 校验后再进入容器 shell；
+ * 客户端在 CONNECT_TIMEOUT 内没有连上则结束 ttyd。会话状态按 sid 校验后写回 /var/run/sight-docker/terminal/<容器 ID>.json，
+ * 避免旧会话退出覆盖同容器新建的会话。
  */
-import { readfile, writefile, rename, glob, access } from 'fs';
+import { readfile, writefile, rename, glob, access, unlink, popen } from 'fs';
 import * as uloop from 'uloop';
 import * as api from 'sight.docker_api';
 
-const DIR = '/tmp/sight-docker/terminal';
-const TTYD = '/usr/bin/ttyd', DOCKER = '/usr/bin/docker';
-/* 启动后这么久没有客户端连上就结束（秒） */
-const CONNECT_TIMEOUT = 60;
-/* ttyd 这么久还没开始监听视为启动失败（秒） */
-const LISTEN_TIMEOUT = 10;
-/* 进入容器：有 bash 用 bash，否则 sh。固定字符串，不含任何外部输入 */
-const SHELL = 'command -v bash >/dev/null 2>&1 && exec bash; exec sh';
+const DIR = '/var/run/sight-docker/terminal';
+const TTYD = '/usr/bin/ttyd';
+const EXEC = '/usr/libexec/sight-docker-exec';
+const CONNECT_TIMEOUT = 60, LISTEN_TIMEOUT = 10, KILL_GRACE = 3;
 const ID_RE = /^[a-f0-9]{64}$/;
+const SID_RE = /^[a-f0-9]{16}$/;
 
-let session = null, file = null;
-for (let q in glob(DIR + '/queue/*.json')) {
-	const id = replace(substr(q, rindex(q, '/') + 1), /\.json$/, '');
-	if (!match(id, ID_RE)) continue;
-	const claimed = `${DIR}/${id}.json`;
-	if (!rename(q, claimed)) continue;
-	try { session = json(readfile(claimed)); } catch { session = null; }
-	file = claimed;
+let session = null, claimed_path = null;
+for (let q in glob(DIR + '/queue/*.json') || []) {
+	const sid = replace(substr(q, rindex(q, '/') + 1), /\.json$/, '');
+	if (!match(sid, SID_RE)) continue;
+	const dst = `${DIR}/${sid}.run`;
+	if (!rename(q, dst)) continue;
+	try { session = json(readfile(dst)); } catch { session = null; }
+	claimed_path = dst;
+	unlink(dst);
 	break;
 }
-if (!session || !match(session.id, ID_RE) || !match(session.base, /^\/[a-f0-9]{32}$/)) exit(1);
+if (!session || !match(session.id, ID_RE) || !match(session.sid, SID_RE) || session.base != '/' + session.sid) exit(1);
 
+const file = `${DIR}/${session.id}.json`;
+const stop_file = `${DIR}/${session.sid}.stop`;
+const token_file = `${DIR}/${session.sid}.token`;
+
+/* 仅当磁盘记录仍指向本次 sid 时才更新，防止被替换的旧会话退出时覆盖新会话 */
 function save() {
-	writefile(file + '.tmp', sprintf('%J', session));
-	rename(file + '.tmp', file);
+	let disk = null;
+	try { disk = json(readfile(file) || ''); } catch { disk = null; }
+	if (disk && disk.sid && disk.sid != session.sid) return;
+	const tmp = `${file}.${session.sid}.tmp`;
+	if (writefile(tmp, sprintf('%J', session))) rename(tmp, file);
 }
 
-/* 本端口是否已在监听（/proc/net/tcp*，状态 0A） */
 function listening(port) {
 	for (let f in ['/proc/net/tcp', '/proc/net/tcp6'])
 		for (let line in split(readfile(f) || '', '\n')) {
@@ -47,9 +51,9 @@ function listening(port) {
 		}
 	return false;
 }
-/* ttyd 只在客户端连上时才派生 docker exec：有子进程即视为已连接 */
+/* ttyd 只在客户端连上时才派生包装脚本与 docker exec：有子进程即视为已连接 */
 function has_child(pid) {
-	for (let f in glob('/proc/[0-9]*/stat')) {
+	for (let f in glob('/proc/[0-9]*/stat') || []) {
 		const s = readfile(f);
 		if (!s) continue;
 		const rest = split(trim(substr(s, rindex(s, ')') + 1)), ' ');
@@ -57,41 +61,83 @@ function has_child(pid) {
 	}
 	return false;
 }
+/* ttyd <= 1.7.3 默认可写且不支持 --writable，按 --help 探测决定是否追加 */
+function supports_writable() {
+	const p = popen(TTYD + ' --help 2>&1', 'r');
+	if (!p) return true;
+	const out = p.read('all') || '';
+	p.close();
+	return index(out, '--writable') >= 0;
+}
 
-const args = ['-d', '1', '-p', '' + session.port, '-i', session.bind, '-b', session.base, '--once', '--check-origin', '--writable',
-	'-t', 'titleFixed=' + session.name, '-t', 'disableLeaveAlert=true'];
+if (access(stop_file)) {
+	unlink(stop_file);
+	unlink(token_file);
+	session.state = 'ended';
+	session.ended = time();
+	session.reason = 'stopped';
+	save();
+	exit(0);
+}
+
+const args = ['-d', '1', '-p', '' + session.port, '-i', session.bind, '-b', session.base, '--once', '--check-origin', '-a'];
+if (supports_writable()) push(args, '--writable');
+push(args, '-t', 'titleFixed=' + session.name, '-t', 'disableLeaveAlert=true');
 if (index(session.bind, ':') >= 0) push(args, '-6');
 if (session.tls) push(args, '-S', '-C', session.cert, '-K', session.key);
-push(args, DOCKER);
+push(args, EXEC, session.sid, session.id);
+
 const host = api.cli_host();
-if (host) push(args, '-H', host);
-push(args, 'exec', '-it', session.id, '/bin/sh', '-c', SHELL);
+const env = host ? { DOCKER_HOST: host } : {};
 
 uloop.init();
 const started = time();
 session.state = 'starting';
 session.started = started;
-const proc = uloop.process(TTYD, args, {}, (code) => {
+const proc = uloop.process(TTYD, args, env, (code) => {
 	session.state = 'ended';
 	session.ended = time();
 	session.exit = code;
+	unlink(token_file);
+	if (access(stop_file)) { session.reason = 'stopped'; unlink(stop_file); }
 	session.reason ??= session.connected ? 'closed' : 'failed';
 	save();
 	uloop.end();
 });
+if (!proc) {
+	unlink(token_file);
+	unlink(stop_file);
+	session.state = 'ended';
+	session.ended = time();
+	session.reason = 'failed';
+	save();
+	exit(1);
+}
 session.pid = proc.pid();
 save();
 
-uloop.interval(1000, () => {
+let ticks = 0, kill_sent = 0;
+function terminate(reason) {
+	if (!kill_sent) {
+		session.reason ??= reason;
+		kill_sent = time();
+		system(['kill', '' + session.pid]);
+	} else if (time() - kill_sent >= KILL_GRACE) {
+		system(['kill', '-9', '' + session.pid]);
+	}
+}
+
+uloop.interval(150, () => {
 	if (session.state == 'ended') return;
+	ticks++;
+	if (access(stop_file)) { terminate('stopped'); return; }
+	if (kill_sent) { terminate(session.reason); return; }
 	if (session.state == 'starting') {
 		if (listening(session.port)) { session.state = 'ready'; save(); }
-		else if (time() - started >= LISTEN_TIMEOUT) { session.reason = 'failed'; system(['kill', '' + session.pid]); return; }
+		else if (time() - started >= LISTEN_TIMEOUT) { terminate('failed'); return; }
 	}
+	if (session.state != 'ready' || (ticks % 6) != 0) return;
 	if (!session.connected && has_child(session.pid)) { session.connected = time(); save(); }
-	if (!session.connected && time() - started >= CONNECT_TIMEOUT) {
-		session.reason = 'timeout';
-		system(['kill', '' + session.pid]);
-	}
+	if (!session.connected && time() - started >= CONNECT_TIMEOUT) terminate('timeout');
 });
 uloop.run();

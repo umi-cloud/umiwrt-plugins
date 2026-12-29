@@ -11,7 +11,7 @@ import * as ds from 'sight.docker_socket';
 /* 守护进程超过这么久没有任何输出视为卡住（毫秒） */
 const IDLE_TIMEOUT = 300000;
 
-function urlencode(value) {
+export function urlencode(value) {
 	return replace('' + value, /[^A-Za-z0-9_.~-]/g, (c) => sprintf('%%%02X', ord(c)));
 }
 
@@ -19,13 +19,15 @@ function api_prefix() {
 	const ctx = cursor();
 	const v = ctx.get('dockerd', 'globals', 'api_version') || '';
 	ctx.unload();
-	return v ? '/' + v : '';
+	return match(v, /^v[0-9]+(\.[0-9]+)?$/) ? '/' + v : '';
 }
 
 // 请求：返回 { code, body }；连接失败 code 为 0、body.message 为原因。
 // opts: { query: {}, body: 对象（JSON）, on_line: fn(msg)（逐行 JSON，此时 body 为 null）, timeout: 毫秒 }
 export function request(method, path, opts) {
 	opts ??= {};
+	if (type(path) != 'string' || substr(path, 0, 1) != '/' || match(path, /[\r\n\0\s?#]/) || match(path, /(^|\/)\.\.(\/|$)/))
+		return { code: 400, body: { message: 'Invalid request path' } };
 	let qs = [];
 	for (let k, v in opts.query)
 		push(qs, urlencode(k) + '=' + urlencode(type(v) == 'bool' ? (v ? 'true' : 'false') : v));
@@ -34,8 +36,12 @@ export function request(method, path, opts) {
 
 	const dest = ds.get_socket_dest_compat();
 	const sock = socket.create(dest.family, socket.SOCK_STREAM);
-	if (!sock || !sock.connect(dest))
+	if (!sock)
 		return { code: 0, body: { message: 'Failed to connect to Docker' } };
+	if (!sock.connect(dest)) {
+		sock.close();
+		return { code: 0, body: { message: 'Failed to connect to Docker' } };
+	}
 	const head = [`${method} ${url} HTTP/1.1`, 'Host: docker', 'User-Agent: sight-docker-task/1', 'Connection: close'];
 	if (opts.body != null) push(head, 'Content-Type: application/json');
 	push(head, 'Content-Length: ' + length(payload), '', '');

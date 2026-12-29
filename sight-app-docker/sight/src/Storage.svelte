@@ -6,14 +6,31 @@
 	/* 存储空间：镜像、容器可写层、卷与容器日志各占多少、能清理多少，并分别处理。
 	   清理已停止的容器按确认框里列出的逐个删除（不删卷），其余用 Docker 的 prune；结束后回读（onreload）。
 	   没有日志上限的容器（不含 Compose 项目里的，那些按项目文件）可一键补上：交给页面的批量重建任务（onlimitlogs） */
-	let { svc, storage, root = '', locked = false, onreload, onlimitlogs } = $props();
+	let { svc, storage: baseStorage, images = [], containers = [], rawVolumes = null, root = '', locked = false, onreload, onlimitlogs } = $props();
+	let dfStorage = $state(null);
+	let dfLoading = $state(false);
+	let dfError = $state('');
+	let dfVersion = 0;
+	const storage = $derived(dfStorage || baseStorage);
+	function loadDf() {
+		const request = ++dfVersion;
+		dfLoading = true; dfError = '';
+		svc.loadStorage(images, containers, rawVolumes)
+			.then(r => { if (alive && request === dfVersion) dfStorage = r.storage; })
+			.catch(e => { if (alive && request === dfVersion) dfError = errorText(e); })
+			.finally(() => { if (alive && request === dfVersion) dfLoading = false; });
+	}
 	let logs = $state(null);         // [{ id, name, project, log, size }]；null 读取中或失败
+	let logsError = $state('');
 	let logsVersion = 0;
-	$effect(() => {
-		storage;
+	function loadLogs() {
 		const request = ++logsVersion;
-		svc.logsUsage().then(r => { if (alive && request === logsVersion) logs = r; }).catch(() => { if (alive && request === logsVersion) logs = null; });
-	});
+		logsError = '';
+		svc.logsUsage()
+			.then(r => { if (alive && request === logsVersion) logs = r; })
+			.catch(e => { if (alive && request === logsVersion) { logs = null; logsError = errorText(e); } });
+	}
+	$effect(() => { baseStorage; dfStorage = null; loadDf(); loadLogs(); });
 	const unlimited = $derived((logs || []).filter(c => !c.project && logOf(c.log) === ''));
 	const logTotal = $derived(logs?.some(c => c.size != null) ? logs.reduce((n, c) => n + (c.size ?? 0), 0) : null);
 	let busy = $state('');
@@ -96,9 +113,11 @@
 
 <div class="stack" data-storage>
 	{#if notice}<Feedback tone={notice.tone} message={notice.text} />{/if}
-	<Card icon="storage" flush>
-		<Toolbar label={t('Storage')} count={total == null ? '' : t('%s in total', fmtBytes(total))} live={false} />
-		<Table headers={[t('Type'), t('Size'), t('Can be cleaned up')]} rows={rows} {cells} rowKey={r => r.key} rowAttrs={r => ({ 'data-storage-row': r.key })} {actions} actionsLabel={t('Actions')} />
+	<Card flush>
+		<Toolbar label={t('Storage')} count={dfLoading ? t('Calculating…') : total == null ? '' : t('%s in total', fmtBytes(total))} live={false} />
+		{#if dfError}<Feedback tone="error" message={t('Disk usage could not be read: %s', dfError)} onretry={loadDf} inset />{/if}
+		{#if logsError}<Feedback tone="error" message={t('Container log usage could not be read: %s', logsError)} onretry={loadLogs} inset />{/if}
+		<Table headers={[t('Type'), t('Size'), t('Can be cleaned up')]} rate={[1]} rows={rows} {cells} rowKey={r => r.key} rowAttrs={r => ({ 'data-storage-row': r.key })} {actions} actionsLabel={t('Actions')} />
 	</Card>
 	{#if root}<p class="muted">{t('Docker keeps its data in %s. Change it in Settings.', root)}</p>{/if}
 </div>

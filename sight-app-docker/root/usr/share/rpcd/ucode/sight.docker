@@ -18,6 +18,7 @@ import * as socket from 'socket';
 import { cursor } from 'uci';
 import * as ds from 'sight.docker_socket';
 import * as ubus from 'ubus';
+import { read_json, ensure_run_dir, task_alive, task_lock, task_unlock } from 'sight.rpc';
 
 // 与 luci.http 的 build_querystring 相同：'?k=v&k=v'，键值按需百分号编码
 function urlencode(value) {
@@ -33,24 +34,14 @@ const http = {
 	}
 };
 
-// const cmdline = fs.readfile('/proc/self/cmdline');
-// const args = split(cmdline, '\0');
 const caller = trim(fs.readfile('/proc/self/comm'));
 
 const BLOCKSIZE = 8192;
-const POLL_TIMEOUT = 8000; // default; can be overridden per request
-// const API_VER = '/v1.47';
+const POLL_TIMEOUT = 8000; // default chunk read timeout (ms)
+const DEFAULT_TIMEOUT = 15000; // default first-byte timeout (ms) so rpcd never hangs indefinitely
+const MAX_BODY = 2097152; // 2 MiB hard response cap
 const PROTOCOL = 'HTTP/1.1';
 const CLIENT_VER = '1';
-
-function merge(a, b) {
-	let c = {};
-	for (let k, v in a)
-		c[k] = v;
-	for (let k, v in b)
-		c[k] = v;
-	return c;
-};
 
 function chunked_body_reader(sock, initial_buffer) {
 	let state = 0, chunklen = 0, buffer = initial_buffer || '';
@@ -106,7 +97,7 @@ function get_api_ver() {
 
 	const ctx = cursor();
 	const version = ctx.get('dockerd', 'globals', 'api_version') || '';
-	const version_str = version ? `/${version}` : '';
+	const version_str = match(version, /^v[0-9]+(\.[0-9]+)?$/) ? `/${version}` : '';
 	ctx.unload();
 
 	return version_str;
@@ -122,7 +113,15 @@ function coerce_values_to_string(obj) {
 
 function call_docker(method, path, options) {
 	options = options || {};
-	const headers = options.headers || {};
+	const headers = {};
+	for (let k, v in (options.headers || {})) {
+		const ks = `${k}`, vs = `${v}`;
+		if (!match(ks, /^[A-Za-z0-9-]+$/) || match(vs, /[\r\n\0]/))
+			return { code: 400, headers: {}, body: { message: 'Invalid request header' } };
+		headers[ks] = vs;
+	}
+	if (type(path) != 'string' || substr(path, 0, 1) != '/' || match(path, /[\r\n\0\s?#]/) || match(path, /(^|\/)\.\.(\/|$)/))
+		return { code: 400, headers: {}, body: { message: 'Invalid request path' } };
 	let payload = options.payload || null;
 
 	/* requires ucode 2026-01-16 if get_socket_dest() provides ip:port e.g.
@@ -142,19 +141,11 @@ function call_docker(method, path, options) {
 	*/
 
 
-	/* works on ucode 2025-12-01 */
 	const sock_dest = ds.get_socket_dest_compat();
 	const sock = socket.create(sock_dest.family, socket.SOCK_STREAM);
 
-	/* works on ucode 2026-01-16 */
-	// const sock_dest = ds.get_socket_dest();
-	// const sock_addr = socket.sockaddr(sock_dest);
-	// const sock = socket.create(sock_addr.family, socket.SOCK_STREAM);
-
-	if (caller != 'rpcd') {
+	if (caller != 'rpcd')
 		print('sock_dest:', sock_dest, '\n');
-		// print('sock_addr:', sock_addr, '\n');
-	}
 	if (!sock) {
 		return {
 			code: 500,
@@ -206,13 +197,12 @@ function call_docker(method, path, options) {
 	sock.send(join('\r\n', req_headers));
 	if (payload) sock.send(payload);
 
-	/* options.timeout（毫秒）：等首个响应的上限，用于要连外网的请求（如搜索），不让 rpcd 长时间卡住 */
-	if (options.timeout) {
-		const ready = socket.poll(options.timeout, [sock, socket.POLLIN]);
-		if (!ready || !length(ready) || !ready[0][1]) {
-			sock.close();
-			return { code: 504, headers: {}, body: { message: 'timeout' } };
-		}
+	/* 等待首个响应：默认不超过 DEFAULT_TIMEOUT，防止 dockerd 卡死阻塞单线程 rpcd */
+	const first_timeout = options.timeout || DEFAULT_TIMEOUT;
+	const first_ready = socket.poll(first_timeout, [sock, socket.POLLIN]);
+	if (!first_ready || !length(first_ready) || !first_ready[0][1]) {
+		sock.close();
+		return { code: 504, headers: {}, body: { message: 'timeout' } };
 	}
 	const response_buff = sock.recv(BLOCKSIZE);
 	if (!response_buff || response_buff === '') {
@@ -251,6 +241,8 @@ function call_docker(method, path, options) {
 				return chunk;
 			}
 
+			let ready = socket.poll(POLL_TIMEOUT, [sock, socket.POLLIN]);
+			if (!ready || !length(ready)) return null;
 			let data = sock.recv(min(BLOCKSIZE, content_length));
 			if (!data || data === '') return null;
 
@@ -261,7 +253,6 @@ function call_docker(method, path, options) {
 	else {
 		// Fallback for HTTP/1.0 or no content-length: read until close or timeout
 		reader = () => {
-			// Poll with 2 second timeout
 			let ready = socket.poll(POLL_TIMEOUT, [sock, socket.POLLIN]);
 			if (!ready || !length(ready)) return null; // Timeout or error
 
@@ -271,9 +262,21 @@ function call_docker(method, path, options) {
 		};
 	}
 
-	let chunks = [], chunk;
+	const max_bytes = options.max_bytes || MAX_BODY;
+	let chunks = [], chunk, total_bytes = 0, truncated = false;
 	while ((chunk = reader())) {
+		if (total_bytes + length(chunk) > max_bytes) {
+			if (options.truncate) {
+				const rem = max_bytes - total_bytes;
+				if (rem > 0) push(chunks, substr(chunk, 0, rem));
+				truncated = true;
+				break;
+			}
+			sock.close();
+			return { code: 500, headers: {}, body: { message: 'Response from Docker is too large' } };
+		}
 		push(chunks, chunk);
+		total_bytes += length(chunk);
 	}
 
 	sock.close();
@@ -313,7 +316,8 @@ function call_docker(method, path, options) {
 	return {
 		code: code,
 		headers: response_headers,
-		body: response_body
+		body: response_body,
+		truncated: truncated
 	};
 };
 
@@ -331,6 +335,14 @@ timeouts at the front end. Good examples of this are:
 We include them here because they can be useful from the command line.
 */
 
+const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+const IMAGE_ID_PATTERN = /^(?:sha256:[a-f0-9]{12,64}|[A-Za-z0-9][A-Za-z0-9_.:\/@-]{0,254})$/;
+const bad_id = () => ({ code: 400, headers: {}, body: { message: 'Invalid identifier' } });
+function seg(val, pat) {
+	if (type(val) != 'string' || !match(val, pat) || index(val, '..') >= 0) return null;
+	return urlencode(val);
+}
+
 const core_methods = {
 	version: { call: () => call_docker('GET', '/version') },
 	info:    { call: () => call_docker('GET', '/info') },
@@ -340,40 +352,40 @@ const core_methods = {
 };
 
 const exec_methods = {
-	start:   { args: { id: '', body: '' }, call: (request) => call_docker('POST', `/exec/${request.args.id}/start`, { payload: request.args.body }) },
-	resize:  { args: { id: '', query: { 'h': 0, 'w': 0 } }, call: (request) => call_docker('POST', `/exec/${request.args.id}/resize`, { query: request.args.query }) },
-	inspect: { args: { id: '' }, call: (request) => call_docker('GET', `/exec/${request.args.id}/json`) },
+	start:   { args: { id: '', body: '' }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('POST', `/exec/${id}/start`, { payload: request.args.body }) : bad_id(); } },
+	resize:  { args: { id: '', query: { 'h': 0, 'w': 0 } }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('POST', `/exec/${id}/resize`, { query: request.args.query }) : bad_id(); } },
+	inspect: { args: { id: '' }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('GET', `/exec/${id}/json`) : bad_id(); } },
 };
 
 const container_methods = {
 	list:    { args: { query: { 'all': false, 'limit': false, 'size': false, 'filters': '' } }, call: (request) => call_docker('GET', '/containers/json', { query: request.args.query }) },
 	create:  { args: { query: { 'name': '', 'platform': '' }, body: {} }, call: (request) => call_docker('POST', '/containers/create', { query: request.args.query, payload: request.args.body }) },
-	inspect: { args: { id: '', query: { 'size': false } }, call: (request) => call_docker('GET', `/containers/${request.args.id}/json`, { query: request.args.query }) },
-	top:     { args: { id: '', query: { 'ps_args': '' } }, call: (request) => call_docker('GET', `/containers/${request.args.id}/top`, { query: request.args.query }) },
-	logs:    { args: { id: '', query: {} }, call: (request) => call_docker('GET', `/containers/${request.args.id}/logs`, { query: request.args.query }) },
-	changes: { args: { id: '' }, call: (request) => call_docker('GET', `/containers/${request.args.id}/changes`) },
-	export:  { args: { id: '' }, call: (request) => call_docker('GET', `/containers/${request.args.id}/export`) },
-	stats:   { args: { id: '', query: { 'stream': false, 'one-shot': false } }, call: (request) => call_docker('GET', `/containers/${request.args.id}/stats`, { query: request.args.query }) },
-	resize:  { args: { id: '', query: { 'h': 0, 'w': 0 } }, call: (request) => call_docker('POST', `/containers/${request.args.id}/resize`, { query: request.args.query }) },
-	start:   { args: { id: '', query: { 'detachKeys': '' } }, call: (request) => call_docker('POST', `/containers/${request.args.id}/start`, { query: request.args.query }) },
-	stop:    { args: { id: '', query: { 'signal': '', 't': 0 } }, call: (request) => call_docker('POST', `/containers/${request.args.id}/stop`, { query: request.args.query }) },
-	restart: { args: { id: '', query: { 'signal': '', 't': 0 } }, call: (request) => call_docker('POST', `/containers/${request.args.id}/restart`, { query: request.args.query }) },
-	kill:    { args: { id: '', query: { 'signal': '' } }, call: (request) => call_docker('POST', `/containers/${request.args.id}/kill`, { query: request.args.query }) },
-	update:  { args: { id: '', body: {} }, call: (request) => call_docker('POST', `/containers/${request.args.id}/update`, { payload: request.args.body }) },
-	rename:  { args: { id: '', query: { 'name': '' } }, call: (request) => call_docker('POST', `/containers/${request.args.id}/rename`, { query: request.args.query }) },
-	pause:   { args: { id: '' }, call: (request) => call_docker('POST', `/containers/${request.args.id}/pause`) },
-	unpause: { args: { id: '' }, call: (request) => call_docker('POST', `/containers/${request.args.id}/unpause`) },
+	inspect: { args: { id: '', query: { 'size': false } }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('GET', `/containers/${id}/json`, { query: request.args.query }) : bad_id(); } },
+	top:     { args: { id: '', query: { 'ps_args': '' } }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('GET', `/containers/${id}/top`, { query: request.args.query }) : bad_id(); } },
+	logs:    { args: { id: '', query: {} }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('GET', `/containers/${id}/logs`, { query: request.args.query }) : bad_id(); } },
+	changes: { args: { id: '' }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('GET', `/containers/${id}/changes`) : bad_id(); } },
+	export:  { args: { id: '' }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('GET', `/containers/${id}/export`) : bad_id(); } },
+	stats:   { args: { id: '', query: { 'stream': false, 'one-shot': false } }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('GET', `/containers/${id}/stats`, { query: request.args.query }) : bad_id(); } },
+	resize:  { args: { id: '', query: { 'h': 0, 'w': 0 } }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('POST', `/containers/${id}/resize`, { query: request.args.query }) : bad_id(); } },
+	start:   { args: { id: '', query: { 'detachKeys': '' } }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('POST', `/containers/${id}/start`, { query: request.args.query }) : bad_id(); } },
+	stop:    { args: { id: '', query: { 'signal': '', 't': 0 } }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('POST', `/containers/${id}/stop`, { query: request.args.query }) : bad_id(); } },
+	restart: { args: { id: '', query: { 'signal': '', 't': 0 } }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('POST', `/containers/${id}/restart`, { query: request.args.query }) : bad_id(); } },
+	kill:    { args: { id: '', query: { 'signal': '' } }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('POST', `/containers/${id}/kill`, { query: request.args.query }) : bad_id(); } },
+	update:  { args: { id: '', body: {} }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('POST', `/containers/${id}/update`, { payload: request.args.body }) : bad_id(); } },
+	rename:  { args: { id: '', query: { 'name': '' } }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('POST', `/containers/${id}/rename`, { query: request.args.query }) : bad_id(); } },
+	pause:   { args: { id: '' }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('POST', `/containers/${id}/pause`) : bad_id(); } },
+	unpause: { args: { id: '' }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('POST', `/containers/${id}/unpause`) : bad_id(); } },
 	// attach
 	// attach websocket
 	// wait
-	remove:  { args: { id: '', query: { 'v': false, 'force': false, 'link': false } }, call: (request) => call_docker('DELETE', `/containers/${request.args.id}`, { query: request.args.query }) },
+	remove:  { args: { id: '', query: { 'v': false, 'force': false, 'link': false } }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('DELETE', `/containers/${id}`, { query: request.args.query }) : bad_id(); } },
 	// archive info
-	info_archive: { args: { id: '', query: { 'path': '' } }, call: (request) => call_docker('HEAD', `/containers/${request.args.id}/archive`, { query: request.args.query }) },
+	info_archive: { args: { id: '', query: { 'path': '' } }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('HEAD', `/containers/${id}/archive`, { query: request.args.query }) : bad_id(); } },
 	// archive get
-	get_archive:  { args: { id: '', query: { 'path': '' } }, call: (request) => call_docker('GET', `/containers/${request.args.id}/archive`, { query: request.args.query }) },
+	get_archive:  { args: { id: '', query: { 'path': '' } }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('GET', `/containers/${id}/archive`, { query: request.args.query }) : bad_id(); } },
 	// archive extract
-	put_archive:  { args: { id: '', query: { 'path': '', 'noOverwriteDirNonDir': '', 'copyUIDGID': '' }, body: '' }, call: (request) => call_docker('PUT', `/containers/${request.args.id}/archive`, { query: request.args.query, payload: request.args.body }) },
-	exec:    { args: { id: '', opts: {} }, call: (request) => call_docker('POST', `/containers/${request.args.id}/exec`, { payload: request.args.opts }) },
+	put_archive:  { args: { id: '', query: { 'path': '', 'noOverwriteDirNonDir': '', 'copyUIDGID': '' }, body: '' }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('PUT', `/containers/${id}/archive`, { query: request.args.query, payload: request.args.body }) : bad_id(); } },
+	exec:    { args: { id: '', opts: {} }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('POST', `/containers/${id}/exec`, { payload: request.args.opts }) : bad_id(); } },
 	prune:   { args: { query: { 'filters': '' } }, call: (request) => call_docker('POST', '/containers/prune', { query: request.args.query }) },
 
 };
@@ -384,51 +396,52 @@ const image_methods = {
 	build:   { args: { query: { '': '' }, headers: {} }, call: (request) => call_docker('POST', '/build', { query: request.args.query, headers: request.args.headers }) },
 	build_prune: { args: { query: { '': '' }, headers: {} }, call: (request) => call_docker('POST', '/build/prune', { query: request.args.query, headers: request.args.headers }) },
 	create:  { args: { query: { '': '' }, headers: {} }, call: (request) => call_docker('POST', '/images/create', { query: request.args.query, headers: request.args.headers }) },
-	inspect: { args: { id: '' }, call: (request) => call_docker('GET', `/images/${request.args.id}/json`) },
-	history: { args: { id: '' }, call: (request) => call_docker('GET', `/images/${request.args.id}/history`) },
-	push:    { args: { name: '', query: { tag: '', platform: '' }, headers: {} }, call: (request) => call_docker('POST', `/images/${request.args.name}/push`, { query: request.args.query, headers: request.args.headers }) },
-	tag:     { args: { id: '', query: { 'repo': '', 'tag': '' } }, call: (request) => call_docker('POST', `/images/${request.args.id}/tag`, { query: request.args.query }) },
-	remove:  { args: { id: '', query: { 'force': false, 'noprune': false } }, call: (request) => call_docker('DELETE', `/images/${request.args.id}`, { query: request.args.query }) },
+	inspect: { args: { id: '' }, call: (request) => { const id = seg(request.args?.id, IMAGE_ID_PATTERN); return id ? call_docker('GET', `/images/${id}/json`) : bad_id(); } },
+	history: { args: { id: '' }, call: (request) => { const id = seg(request.args?.id, IMAGE_ID_PATTERN); return id ? call_docker('GET', `/images/${id}/history`) : bad_id(); } },
+	push:    { args: { name: '', query: { tag: '', platform: '' }, headers: {} }, call: (request) => { const name = seg(request.args?.name, IMAGE_ID_PATTERN); return name ? call_docker('POST', `/images/${name}/push`, { query: request.args.query, headers: request.args.headers }) : bad_id(); } },
+	tag:     { args: { id: '', query: { 'repo': '', 'tag': '' } }, call: (request) => { const id = seg(request.args?.id, IMAGE_ID_PATTERN); return id ? call_docker('POST', `/images/${id}/tag`, { query: request.args.query }) : bad_id(); } },
+	remove:  { args: { id: '', query: { 'force': false, 'noprune': false } }, call: (request) => { const id = seg(request.args?.id, IMAGE_ID_PATTERN); return id ? call_docker('DELETE', `/images/${id}`, { query: request.args.query }) : bad_id(); } },
 	search:  { args: { query: { 'term': '', 'limit': 0, 'filters': '' } }, call: (request) => call_docker('GET', '/images/search', { query: request.args.query }) },
 	prune:   { args: { query: { 'filters': '' } }, call: (request) => call_docker('POST', '/images/prune', { query: request.args.query }) },
 	// create/commit
-	get:     { args: { id: '' }, call: (request) => call_docker('GET', `/images/${request.args.id}/get`) },
+	get:     { args: { id: '' }, call: (request) => { const id = seg(request.args?.id, IMAGE_ID_PATTERN); return id ? call_docker('GET', `/images/${id}/get`) : bad_id(); } },
 	// get == export several
 	load:    { args: { query: { 'quiet': false } }, call: (request) => call_docker('POST', '/images/load', { query: request.args.query }) },
 };
 
 const network_methods = {
 	list:    { args: { query: { 'filters': '' } }, call: (request) => call_docker('GET', '/networks', { query: request.args.query }) },
-	inspect: { args: { id: '', query: { 'verbose': false, 'scope': '' } }, call: (request) => call_docker('GET', `/networks/${request.args.id}`, { query: request.args.query }) },
-	remove:  { args: { id: '' }, call: (request) => call_docker('DELETE', `/networks/${request.args.id}`) },
+	inspect: { args: { id: '', query: { 'verbose': false, 'scope': '' } }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('GET', `/networks/${id}`, { query: request.args.query }) : bad_id(); } },
+	remove:  { args: { id: '' }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('DELETE', `/networks/${id}`) : bad_id(); } },
 	create:  { args: { body: {} }, call: (request) => call_docker('POST', '/networks/create', { payload: request.args.body }) },
-	connect: { args: { id: '', body: {} }, call: (request) => call_docker('POST', `/networks/${request.args.id}/connect`, { payload: request.args.body }) },
-	disconnect: { args: { id: '', body: {} }, call: (request) => call_docker('POST', `/networks/${request.args.id}/disconnect`, { payload: request.args.body }) },
+	connect: { args: { id: '', body: {} }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('POST', `/networks/${id}/connect`, { payload: request.args.body }) : bad_id(); } },
+	disconnect: { args: { id: '', body: {} }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('POST', `/networks/${id}/disconnect`, { payload: request.args.body }) : bad_id(); } },
 	prune:   { args: { query: { 'filters': '' } }, call: (request) => call_docker('POST', '/networks/prune', { query: request.args.query }) },
 };
 
 const volume_methods = {
 	list:    { args: { query: { 'filters': '' } }, call: (request) => call_docker('GET', '/volumes', { query: request.args.query }) },
 	create:  { args: { opts: {} }, call: (request) => call_docker('POST', '/volumes/create', { payload: request.args.opts }) },
-	inspect: { args: { id: '' }, call: (request) => call_docker('GET', `/volumes/${request.args.id}`) },
-	update:  { args: { id: '', query: { 'version': 0 }, spec: {} }, call: (request) => call_docker('PUT', `/volumes/${request.args.id}`, { query: request.args.query, payload: request.args.spec }) },
-	remove:  { args: { id: '', query: { 'force': false } }, call: (request) => call_docker('DELETE', `/volumes/${request.args.id}`, { query: request.args.query }) },
+	inspect: { args: { id: '' }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('GET', `/volumes/${id}`) : bad_id(); } },
+	update:  { args: { id: '', query: { 'version': 0 }, spec: {} }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('PUT', `/volumes/${id}`, { query: request.args.query, payload: request.args.spec }) : bad_id(); } },
+	remove:  { args: { id: '', query: { 'force': false } }, call: (request) => { const id = seg(request.args?.id, ID_PATTERN); return id ? call_docker('DELETE', `/volumes/${id}`, { query: request.args.query }) : bad_id(); } },
 	prune:   { args: { query: { 'filters': '' } }, call: (request) => call_docker('POST', '/volumes/prune', { query: request.args.query }) },
 };
 
 /* ---- 以下为 Sight 增加的方法（对象 sight.docker），不属于上游 ---- */
 
-const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const FULL_ID = /^[a-f0-9]{64}$/;
 const NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.-]+$/;
 /* Compose 项目名：小写字母、数字、- 与 _，字母或数字开头（与 Compose 规范一致） */
 const PROJECT_PATTERN = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 const LOG_LIMIT = 524288, LOG_TAIL_MAX = 5000;
-/* 镜像引用：[仓库主机[:端口]/]路径[:标签 | @sha256:摘要]，只含字母数字与 . _ - : / @，不会被 shell 解释 */
+/* 镜像引用：[仓库主机[:端口]/]路径[:标签 | @sha256:摘要]，只含字母数字与 . _ - : / @ 且拒绝 .. */
 const IMAGE_PATTERN = /^([A-Za-z0-9.-]+(:[0-9]+)?\/)?[a-z0-9]+([._-]+[a-z0-9]+)*(\/[a-z0-9]+([._-]+[a-z0-9]+)*)*(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}|@sha256:[a-f0-9]{64})?$/;
-const TASK_DIR = '/tmp/sight-docker';
-const TASK = TASK_DIR + '/task.json', TASK_LOG = TASK_DIR + '/task.log', TASK_LOCK = TASK_DIR + '/start.lock';
+const valid_image_ref = (image) => type(image) == 'string' && length(image) <= 255 && !!match(image, IMAGE_PATTERN) && index(image, '..') < 0;
+const TASK_DIR = '/var/run/sight-docker';
+const TASK = TASK_DIR + '/task.json', TASK_LOG = TASK_DIR + '/task.log';
 const TASK_RUNNER = '/usr/libexec/sight-docker-task';
+const TASK_TAG = 'sight-docker-task';
 const UPDATES = TASK_DIR + '/updates.json';
 const SEARCH_LIMIT = 25, SEARCH_TIMEOUT = 10000;
 const OUTPUT_LIMIT = 16384;
@@ -439,17 +452,22 @@ const COMPOSE_BIN = '/usr/bin/docker-compose';
 const COMPOSE_LIMIT = 131072;
 const TERM_DIR = TASK_DIR + '/terminal';
 const TERM_RUNNER = '/usr/libexec/sight-docker-terminal';
-/* 终端会话的端口范围：每次随机取一个空闲的 */
-const TERM_PORT_FIRST = 7682, TERM_PORT_COUNT = 100;
+/* 终端会话的端口范围与并发上限 */
+const TERM_PORT_FIRST = 7682, TERM_PORT_COUNT = 100, MAX_TERM_SESSIONS = 8;
 
 /* 日志多路复用流：每帧 8 字节头（[0] 流类型 0–2，[1..3] 为 0，[4..7] 大端长度）后接内容；
-   容器开了 TTY 时为原始流，按帧解析失败即原样返回 */
-function demux(raw) {
+   容器开了 TTY 时为原始流，按帧解析失败即原样返回；truncated 时忽略末尾残帧 */
+function demux(raw, truncated) {
 	let out = [], pos = 0, n = length(raw);
 	while (pos < n) {
-		if (pos + 8 > n || ord(raw, pos) > 2 || ord(raw, pos + 1) || ord(raw, pos + 2) || ord(raw, pos + 3))
+		if (pos + 8 > n) return truncated && length(out) ? join('', out) : null;
+		if (ord(raw, pos) > 2 || ord(raw, pos + 1) || ord(raw, pos + 2) || ord(raw, pos + 3))
 			return null;
 		const size = (ord(raw, pos + 4) << 24) | (ord(raw, pos + 5) << 16) | (ord(raw, pos + 6) << 8) | ord(raw, pos + 7);
+		if (pos + 8 + size > n) {
+			if (truncated) { push(out, substr(raw, pos + 8)); break; }
+			return null;
+		}
 		push(out, substr(raw, pos + 8, size));
 		pos += 8 + size;
 	}
@@ -457,7 +475,7 @@ function demux(raw) {
 }
 
 /* 容器日志转成纯文本：不依赖 docker CLI 与本机套接字，dockerd 在其它主机（globals.hosts）时同样可读。
-   每行带时间戳；since（UNIX 秒，可带小数）只取此后的记录，供页面跟随时增量读取。超过上限时从最早的整行截掉 */
+   每行带时间戳；since（UNIX 秒，可带小数）只取此后的记录，供页面跟随时增量读取。读取设字节上限防爆内存 */
 function container_logs(request) {
 	const id = request.args?.id, tail = int(request.args?.tail) || 200, since = request.args?.since;
 	if (type(id) != 'string' || !match(id, ID_PATTERN))
@@ -468,10 +486,10 @@ function container_logs(request) {
 			return { code: 400, body: { message: 'Invalid since' } };
 		query.since = since;
 	}
-	const r = call_docker('GET', `/containers/${id}/logs`, { query: query });
+	const r = call_docker('GET', `/containers/${id}/logs`, { query: query, max_bytes: 1048576, truncate: true });
 	if (r.code >= 300) return { code: r.code, body: r.body };
 	let raw = type(r.body) == 'string' ? r.body : '';
-	let text = demux(raw) ?? raw;
+	let text = demux(raw, r.truncated) ?? raw;
 	if (length(text) > LOG_LIMIT) {
 		text = substr(text, length(text) - LOG_LIMIT);
 		const nl = index(text, '\n');
@@ -501,19 +519,9 @@ function container_usage() {
 	return { code: 200, body: { states: states, samples: samples } };
 }
 
-function read_json(path) {
-	const s = fs.readfile(path);
-	if (!s) return null;
-	try { return json(s); } catch { return null; }
-}
 function write_json(path, value) {
 	fs.writefile(path + '.tmp', sprintf('%J', value));
 	return fs.rename(path + '.tmp', path);
-}
-/* 任务与会话文件含容器配置与一次性路径，目录只给 root */
-function private_dir(path) {
-	fs.mkdir(path, 0700);
-	fs.chmod(path, 0700);
 }
 
 /* ---- 后台任务：同一时间一个（拉取镜像、重建容器、Compose） ---- */
@@ -522,7 +530,8 @@ function current_task() {
 	const t = read_json(TASK);
 	if (!t) return null;
 	if (t.state == 'running') {
-		const alive = t.pid ? fs.access(`/proc/${t.pid}`) : time() - t.started < SPAWN_GRACE;
+		const dt = time() - (t.started ?? 0);
+		const alive = t.pid ? task_alive(t.pid, TASK_TAG) : (dt >= -5 && dt < SPAWN_GRACE);
 		if (!alive) { t.state = 'failed'; t.error = t.error || 'The task stopped unexpectedly'; }
 	}
 	return t;
@@ -545,17 +554,20 @@ function public_task(t) {
 
 /* 写入任务并启动后台脚本；命令行固定，参数由脚本从任务文件读取，输出写进任务日志 */
 function start_task(t) {
-	private_dir(TASK_DIR);
-	if (!fs.mkdir(TASK_LOCK)) return { error: 'busy' };
-	if (current_task()?.state == 'running') { fs.rmdir(TASK_LOCK); return { error: 'busy' }; }
-	t.state = 'running';
-	t.started = time();
-	t.steps = map(t.steps, (name) => ({ name: name, state: 'pending' }));
-	write_json(TASK, t);
-	fs.writefile(TASK_LOG, '');
-	system(`${TASK_RUNNER} </dev/null >>${TASK_LOG} 2>&1 &`);
-	fs.rmdir(TASK_LOCK);
-	return { task: public_task(t) };
+	if (!task_lock(TASK_DIR, TASK_TAG)) return { error: 'busy' };
+	let ok = false;
+	try {
+		t.state = 'running';
+		t.started = time();
+		t.steps = map(t.steps, (name) => ({ name: name, state: 'pending' }));
+		write_json(TASK, t);
+		fs.writefile(TASK_LOG, '');
+		system(`${TASK_RUNNER} </dev/null >>${TASK_LOG} 2>&1 &`);
+		ok = true;
+	} catch (e) {
+	}
+	task_unlock(TASK_DIR);
+	return ok ? { task: public_task(t) } : { error: 'failed' };
 }
 
 function task_status() {
@@ -568,7 +580,7 @@ function task_status() {
 /* 拉取镜像可能要几分钟，超过 rpcd 调用超时：交给后台任务 */
 function pull_start(request) {
 	const image = request.args?.image;
-	if (type(image) != 'string' || length(image) > 255 || !match(image, IMAGE_PATTERN))
+	if (!valid_image_ref(image))
 		return { error: 'invalid image' };
 	return start_task({ kind: 'pull', image: image, steps: ['pull'] });
 }
@@ -585,13 +597,13 @@ function recreate_start(request) {
 	if (r.code == 404) return { error: 'not_found' };
 	if (r.code >= 300) return { code: r.code, error: r.body?.message || 'failed' };
 	const image = mode == 'update' ? r.body.Config?.Image : body.Image;
-	if (type(image) != 'string' || length(image) > 255 || !match(image, IMAGE_PATTERN))
+	if (!valid_image_ref(image))
 		return { error: 'invalid image' };
 	return start_task({ kind: 'recreate', mode: mode, id: r.body.Id, name: ltrim(r.body.Name, '/'), new_name: name || null,
 		image: image, body: body, steps: ['pull', 'stop', 'create', 'start', 'cleanup'] });
 }
 
-const valid_tag_ref = (image) => type(image) == 'string' && length(image) <= 255 && !!match(image, IMAGE_PATTERN) && index(image, '@') < 0;
+const valid_tag_ref = (image) => valid_image_ref(image) && index(image, '@') < 0;
 
 /* 检查更新：只向仓库查询标签当前对应的摘要（GET /distribution，不下载），结果写入 UPDATES，
    由页面与本机镜像的摘要比对。仓库可能很慢，放在后台任务里，不占用 rpcd */
@@ -640,7 +652,7 @@ function update_start(request) {
 		if (r.code == 404) return { error: 'not_found' };
 		if (r.code >= 300) return { code: r.code, error: r.body?.message || 'failed' };
 		const image = mode == 'update' ? r.body.Config?.Image : it.body.Image;
-		if (mode == 'update' ? !valid_tag_ref(image) : (type(image) != 'string' || length(image) > 255 || !match(image, IMAGE_PATTERN)))
+		if (mode == 'update' ? !valid_tag_ref(image) : !valid_image_ref(image))
 			return { error: 'invalid image' };
 		for (let x in list) if (x.id == r.body.Id) return { error: 'invalid' };
 		push(list, { id: r.body.Id, name: ltrim(r.body.Name, '/'), image: image, body: it.body });
@@ -719,11 +731,11 @@ function compose_write(request) {
 	const existed = !!fs.access(file);
 	if (create && existed) return { error: 'exists' };
 	if (!create && !existed) return { error: 'not_found' };
-	fs.mkdir('/etc/sight-docker', 0700);
-	fs.mkdir(COMPOSE_DIR, 0700);
-	fs.mkdir(dir, 0700);
+	fs.mkdir('/etc/sight-docker', 0o700);
+	fs.mkdir(COMPOSE_DIR, 0o700);
+	fs.mkdir(dir, 0o700);
 	if (!fs.writefile(tmp, content)) return { error: 'failed' };
-	const rc = system([COMPOSE_BIN, '--ansi', 'never', '-p', name, '--project-directory', dir, '-f', tmp, 'config', '--quiet'], 20000);
+	const rc = system([COMPOSE_BIN, '--ansi', 'never', '-p', name, '--project-directory', dir, '-f', tmp, 'config', '--quiet'], 10000);
 	if (rc != 0) {
 		fs.unlink(tmp);
 		if (!existed) fs.rmdir(dir);
@@ -756,51 +768,125 @@ function migrate_start(request) {
 	for (let c in ctrs) {
 		if (type(c) != 'object' || type(c.name) != 'string' || !match(c.name, NAME_PATTERN) || type(c.body) != 'object') return { error: 'invalid' };
 		const image = c.body.Image;
-		if (type(image) != 'string' || length(image) > 255 || !match(image, IMAGE_PATTERN)) return { error: 'invalid image' };
+		if (!valid_image_ref(image)) return { error: 'invalid image' };
 	}
 	for (let p in projects) if (!valid_project(p) || !fs.access(`${project_dir(p)}/compose.yaml`)) return { error: 'invalid' };
 	return start_task({ kind: 'migrate', old_root: rtrim(old_root, '/'), networks: nets, volumes: vols, containers: ctrs, projects: projects,
 		steps: ['restart', 'networks', 'volumes', 'containers', 'compose'] });
 }
 
-/* ---- 容器终端：一次性的 ttyd 会话，只监听 LAN 侧地址 ---- */
+/* ---- 容器终端：一次性的 ttyd 会话，只监听 LAN 侧地址，令牌经 0600 文件校验 ---- */
 
 let bus = null;
-/* 可以绑定的本机地址：所属防火墙区域放行入站（input ACCEPT）且不做地址伪装的接口地址，另加回环 */
+
+function write_secret(path, token) {
+	const tmp = path + '.tmp';
+	const f = fs.open(tmp, 'w', 0o600);
+	if (!f) return false;
+	const ok = f.write(token + '\n') != null && f.flush() === true && f.close() === true;
+	if (!ok) { fs.unlink(tmp); return false; }
+	return !!fs.rename(tmp, path);
+}
+
+function is_local_ip(addr) {
+	if (type(addr) != 'string') return false;
+	if (match(addr, /^(10\.|192\.168\.|127\.|172\.(1[6-9]|2[0-9]|3[01])\.)/)) return true;
+	const low = lc(addr);
+	return low == '::1' || !!match(low, /^(fc|fd)[0-9a-f]{2}:|^fe[89ab][0-9a-f]:/);
+}
+
+/* 可绑定的本机地址：放行非 WAN 且允许入站的区域（兼容旁路由 lan 开 masq=1 与无防火墙 Dumb AP），另加回环 */
 function lan_addresses() {
 	const ctx = cursor();
+	let default_input = 'REJECT';
+	ctx.foreach('firewall', 'defaults', (d) => {
+		if (d.input) default_input = d.input;
+	});
 	const nets = {};
+	let zone_count = 0;
 	ctx.foreach('firewall', 'zone', (z) => {
-		if (z.input != 'ACCEPT' || z.masq == '1') return;
-		for (let n in (type(z.network) == 'array' ? z.network : split(z.network || '', /\s+/)))
-			if (n) nets[n] = true;
+		zone_count++;
+		const name = z.name || '';
+		if (match(lc(name), /^wan([0-9_.-]|$)/)) return;
+		if ((z.input || default_input) != 'ACCEPT') return;
+		const list = type(z.network) == 'array' ? z.network : split(z.network || '', /\s+/);
+		if (!length(list) && name) push(list, name);
+		const masq = z.masq == '1';
+		for (let n in list) {
+			if (!n || match(lc(n), /^wan([0-9_.-]|$)/)) continue;
+			nets[n] = nets[n] ? { masq: nets[n].masq && masq } : { masq };
+		}
 	});
 	ctx.unload();
+
 	bus ??= ubus.connect();
 	const dump = bus?.call('network.interface', 'dump')?.interface || [];
-	const out = { v4: [], all: { '127.0.0.1': true, '::1': true }, lan: null };
+	const out = { v4: [], v6: [], all: { '127.0.0.1': true, '::1': true }, lan: null, lan6: null };
+	const add_v4 = (iface, addr) => {
+		push(out.v4, addr);
+		out.all[addr] = true;
+		if (iface == 'lan') out.lan ??= addr;
+	};
+	const add_v6 = (iface, addr) => {
+		const low = lc(addr);
+		push(out.v6, addr);
+		out.all[addr] = true;
+		out.all[low] = true;
+		if (iface == 'lan') out.lan6 ??= addr;
+	};
+
 	for (let i in dump) {
-		if (!nets[i.interface] || !i.up) continue;
-		for (let a in i['ipv4-address'] || []) {
-			push(out.v4, a.address);
-			out.all[a.address] = true;
-			if (i.interface == 'lan') out.lan ??= a.address;
+		if (!i.up) continue;
+		const iface = i.interface || '';
+		let local_only = false;
+		if (zone_count > 0) {
+			if (!nets[iface]) continue;
+			local_only = nets[iface].masq;
+		} else {
+			if (match(lc(iface), /^wan([0-9_.-]|$)/)) continue;
+			local_only = iface != 'lan';
 		}
-		for (let a in i['ipv6-address'] || []) out.all[a.address] = true;
-		for (let p in i['ipv6-prefix-assignment'] || []) if (p['local-address']?.address) out.all[p['local-address'].address] = true;
+		for (let a in i['ipv4-address'] || [])
+			if (!local_only || is_local_ip(a.address)) add_v4(iface, a.address);
+		for (let a in i['ipv6-address'] || [])
+			if (!local_only || is_local_ip(a.address)) add_v6(iface, a.address);
+		for (let p in i['ipv6-prefix-assignment'] || [])
+			if (p['local-address']?.address && (!local_only || is_local_ip(p['local-address'].address)))
+				add_v6(iface, p['local-address'].address);
 	}
 	return out;
 }
 
-/* 浏览器访问 Sight 用的地址：是 LAN 侧地址就绑定它；是主机名则绑定 lan 接口的 IPv4；其它（如 WAN 地址）拒绝 */
+/* 浏览器访问 Sight 用的地址：是 LAN 侧地址就绑定它；是主机名则按 LAN IPv4 → 其余 IPv4 → LAN IPv6 → 其余 IPv6 绑定 */
 function bind_address(host) {
 	if (type(host) != 'string' || length(host) > 255) return null;
 	host = trim(host, '[]');
 	const lan = lan_addresses();
-	if (lan.all[host]) return host;
+	if (lan.all[host] || lan.all[lc(host)]) return host;
 	if (match(host, /^[0-9.]+$/) || index(host, ':') >= 0) return null;
 	if (!match(host, /^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$/)) return null;
-	return lan.lan ?? lan.v4[0];
+	return lan.lan ?? lan.v4[0] ?? lan.lan6 ?? lan.v6[0];
+}
+
+function find_tls_cert() {
+	const candidates = [];
+	const ctx = cursor();
+	const main_c = ctx.get('uhttpd', 'main', 'cert'), main_k = ctx.get('uhttpd', 'main', 'key');
+	if (main_c && main_k) push(candidates, [main_c, main_k]);
+	ctx.foreach('uhttpd', 'uhttpd', (s) => {
+		if (s['.name'] == 'main' || !s.listen_https) return;
+		if (s.cert && s.key) push(candidates, [s.cert, s.key]);
+	});
+	ctx.foreach('nginx', 'server', (s) => {
+		if (s.ssl_certificate && s.ssl_certificate_key)
+			push(candidates, [s.ssl_certificate, s.ssl_certificate_key]);
+	});
+	ctx.unload();
+	push(candidates, ['/etc/uhttpd.crt', '/etc/uhttpd.key']);
+	push(candidates, ['/etc/nginx/conf.d/_lan.crt', '/etc/nginx/conf.d/_lan.key']);
+	for (let pair in candidates)
+		if (fs.access(pair[0], 'r') && fs.access(pair[1], 'r')) return { cert: pair[0], key: pair[1] };
+	return null;
 }
 
 function used_ports() {
@@ -818,21 +904,59 @@ function random_hex(bytes) {
 	return length(raw) == bytes ? hexenc(raw) : null;
 }
 
-/* 会话文件；runner 已退出（或启动失败）的会话视为结束 */
+function term_alive(s) {
+	if (!s || s.state == 'ended') return false;
+	const dt = time() - (s.created ?? 0);
+	return s.pid ? task_alive(s.pid, '/usr/bin/ttyd') : (dt >= -5 && dt < SPAWN_GRACE);
+}
+
+/* 会话文件；runner 已退出（或启动失败）的会话落盘记为结束并清理令牌 */
 function term_session(id) {
-	const s = read_json(`${TERM_DIR}/${id}.json`) || read_json(`${TERM_DIR}/queue/${id}.json`);
+	const disk_path = `${TERM_DIR}/${id}.json`;
+	const s = read_json(disk_path);
 	if (!s) return null;
-	if (s.state != 'ended') {
-		const alive = s.pid ? fs.access(`/proc/${s.pid}`) : time() - s.created < SPAWN_GRACE;
-		if (!alive) { s.state = 'ended'; s.reason ??= 'failed'; }
+	if (s.state != 'ended' && !term_alive(s)) {
+		s.state = 'ended';
+		s.ended ??= time();
+		s.reason ??= 'failed';
+		if (s.sid) fs.unlink(`${TERM_DIR}/${s.sid}.token`);
+		write_json(disk_path, s);
 	}
 	return s;
 }
-/* 给页面的会话：一次性路径只在启动时返回 */
-function public_session(s, secret) {
+
+/* 清理一小时前结束的终端会话文件，并回收进程已消失的会话与过期队列 */
+function terminal_prune() {
+	const now = time();
+	for (let f in fs.glob(TERM_DIR + '/*.json') || []) {
+		const s = read_json(f);
+		if (!s) continue;
+		if (s.state != 'ended' && !term_alive(s)) {
+			s.state = 'ended';
+			s.ended = now;
+			s.reason ??= 'failed';
+			if (s.sid) fs.unlink(`${TERM_DIR}/${s.sid}.token`);
+			write_json(f, s);
+		}
+		if (s.state == 'ended' && now - (s.ended ?? s.created ?? 0) > 3600) {
+			fs.unlink(f);
+			if (s.sid) { fs.unlink(`${TERM_DIR}/${s.sid}.token`); fs.unlink(`${TERM_DIR}/${s.sid}.stop`); }
+		}
+	}
+	for (let f in fs.glob(TERM_DIR + '/queue/*.json') || []) {
+		const s = read_json(f);
+		const dt = s ? now - (s.created ?? 0) : SPAWN_GRACE + 1;
+		if (dt >= SPAWN_GRACE) {
+			fs.unlink(f);
+			if (s?.sid) fs.unlink(`${TERM_DIR}/${s.sid}.token`);
+		}
+	}
+}
+/* 给页面的会话：一次性令牌只在启动/复用时随 path 返回 */
+function public_session(s, token) {
 	if (!s) return null;
-	const out = { id: s.id, port: s.port, tls: s.tls, state: s.state, connected: s.connected || null, created: s.created, reason: s.reason || null, timeout: 60 };
-	if (secret) out.path = s.base + '/';
+	const out = { id: s.id, port: s.port, tls: s.tls, state: s.state ?? 'starting', connected: s.connected || null, created: s.created, reason: s.reason || null, timeout: 60 };
+	if (token) out.path = s.base + '/?arg=' + token;
 	return out;
 }
 
@@ -846,12 +970,13 @@ function running_container(id) {
 	return { container: r.body };
 }
 
-/* 只结束自己启动的 ttyd：核对进程命令行里的一次性路径 */
+/* 只结束自己启动的 ttyd：核对进程命令行里的会话路径 */
 function terminal_kill(s) {
-	if (!s?.pid) return false;
+	if (!s?.pid) return true;
+	if (!task_alive(s.pid, '/usr/bin/ttyd')) return true;
 	const cmdline = fs.readfile(`/proc/${s.pid}/cmdline`) || '';
 	if (index(cmdline, '/usr/bin/ttyd\0') != 0 || index(cmdline, '\0' + s.base + '\0') < 0) return false;
-	return system(['kill', '' + s.pid]) == 0;
+	return system(['kill', '' + s.pid]) == 0 || !task_alive(s.pid, '/usr/bin/ttyd');
 }
 
 function terminal_start(request) {
@@ -864,36 +989,61 @@ function terminal_start(request) {
 	if (!bind) return { error: 'not_lan' };
 	let cert = null, key = null;
 	if (tls) {
-		const ctx = cursor();
-		cert = ctx.get('uhttpd', 'main', 'cert') || '/etc/uhttpd.crt';
-		key = ctx.get('uhttpd', 'main', 'key') || '/etc/uhttpd.key';
-		ctx.unload();
-		if (!fs.access(cert) || !fs.access(key)) return { error: 'no_certificate' };
+		const found = find_tls_cert();
+		if (!found) return { error: 'no_certificate' };
+		cert = found.cert;
+		key = found.key;
 	}
-	private_dir(TASK_DIR);
-	private_dir(TERM_DIR);
-	private_dir(TERM_DIR + '/queue');
-	if (!fs.mkdir(TERM_DIR + '/start.lock')) return { error: 'busy' };
-	const done = (r) => { fs.rmdir(TERM_DIR + '/start.lock'); return r; };
-	/* 同一容器同时只一个会话：还没有人连上的会话直接复用，已连上的需先结束 */
-	const old = term_session(id);
-	if (old && old.state != 'ended') {
-		if (old.connected) return done({ error: 'in_use', session: public_session(old) });
-		if (old.bind == bind && old.tls == tls) return done({ session: public_session(old, true) });
-		terminal_kill(old);
+	if (!ensure_run_dir(TASK_DIR) || !ensure_run_dir(TERM_DIR) || !ensure_run_dir(TERM_DIR + '/queue')) return { error: 'failed' };
+	if (!task_lock(TERM_DIR, null)) return { error: 'busy' };
+	let result = { error: 'failed' };
+	try {
+		terminal_prune();
+		/* 同一容器同时只一个会话：未连上且令牌仍在则复用，已连上需先结束 */
+		const old = term_session(id);
+		if (old && old.state != 'ended') {
+			const old_tok = old.sid ? trim(fs.readfile(`${TERM_DIR}/${old.sid}.token`) || '') : '';
+			if (old.connected) { result = { error: 'in_use', session: public_session(old) }; }
+			else if (old.bind == bind && old.tls == tls && old_tok) { result = { session: public_session(old, old_tok) }; }
+			else {
+				if (old.sid) { fs.writefile(`${TERM_DIR}/${old.sid}.stop`, ''); fs.unlink(`${TERM_DIR}/${old.sid}.token`); }
+				terminal_kill(old);
+			}
+		}
+		if (result.error == 'failed') {
+			const used = used_ports();
+			let active_count = 0;
+			for (let f in fs.glob(TERM_DIR + '/*.json') || []) {
+				const s = read_json(f);
+				if (term_alive(s) && s.id != id) {
+					active_count++;
+					if (s.port) used[s.port] = true;
+				}
+			}
+			for (let f in fs.glob(TERM_DIR + '/queue/*.json') || []) {
+				const s = read_json(f);
+				if (s) {
+					active_count++;
+					if (s.port) used[s.port] = true;
+				}
+			}
+			const free = [];
+			for (let p = TERM_PORT_FIRST; p < TERM_PORT_FIRST + TERM_PORT_COUNT; p++) if (!used[p]) push(free, p);
+			const sid = random_hex(8), tok = random_hex(16), pick = random_hex(2);
+			if (active_count < MAX_TERM_SESSIONS && length(free) && sid && tok && pick) {
+				const s = { id: id, sid: sid, name: name, port: free[int(pick, 16) % length(free)], bind: bind, base: '/' + sid, tls: tls, cert: cert, key: key, state: 'starting', created: time() };
+				if (write_secret(`${TERM_DIR}/${sid}.token`, tok) && write_json(`${TERM_DIR}/${id}.json`, s) && write_json(`${TERM_DIR}/queue/${sid}.json`, s)) {
+					system(`${TERM_RUNNER} </dev/null >/dev/null 2>&1 &`);
+					result = { session: public_session(s, tok) };
+				} else {
+					fs.unlink(`${TERM_DIR}/${sid}.token`);
+				}
+			}
+		}
+	} catch (e) {
 	}
-	const used = used_ports();
-	for (let f in fs.glob(TERM_DIR + '/*.json')) { const s = read_json(f); if (s?.port) used[s.port] = true; }
-	const free = [];
-	for (let p = TERM_PORT_FIRST; p < TERM_PORT_FIRST + TERM_PORT_COUNT; p++) if (!used[p]) push(free, p);
-	const secret = random_hex(16), pick = random_hex(2);
-	if (!length(free) || !secret || !pick) return done({ error: 'failed' });
-	const s = { id: id, name: name, port: free[int(pick, 16) % length(free)], bind: bind, base: '/' + secret, tls: tls, cert: cert, key: key, created: time() };
-	fs.unlink(`${TERM_DIR}/${id}.json`);
-	write_json(`${TERM_DIR}/queue/${id}.json`, s);
-	system(`${TERM_RUNNER} </dev/null >/dev/null 2>&1 &`);
-	s.state = 'starting';
-	return done({ session: public_session(s, true) });
+	task_unlock(TERM_DIR);
+	return result;
 }
 
 function terminal_status(request) {
@@ -913,6 +1063,10 @@ function terminal_stop(request) {
 	if (type(id) != 'string' || !match(id, FULL_ID)) return { error: 'invalid' };
 	const s = term_session(id);
 	if (!s || s.state == 'ended') return { stopped: false };
+	if (s.sid) {
+		fs.writefile(`${TERM_DIR}/${s.sid}.stop`, '');
+		fs.unlink(`${TERM_DIR}/${s.sid}.token`);
+	}
 	return { stopped: terminal_kill(s) };
 }
 

@@ -36,6 +36,8 @@
 	const hasTz = $derived([...form.env, envDraft].some(e => e.trim().startsWith('TZ=')));
 	let errors = $state([]);
 	let errorSummary = $state();
+	let advancedOpen = $state(false);
+	const ADVANCED_FIELDS = new Set(['create-hostname', 'create-memory', 'create-cpus', 'create-caps', 'create-devices', 'create-command']);
 	let busy = $state(false);
 	let phase = $state('');          // pull | create
 	let alive = true;
@@ -92,7 +94,10 @@
 		if (capDraft.trim()) { form.caps = [...form.caps, capDraft.trim()]; capDraft = ''; }
 		errors = validateCreate(form, edit ? names.filter(n => n !== edit.name) : names, { subnets, cpus })
 			.map(x => ({ text: t(x.message, ...(x.args || [])), field: `create-${x.field}` }));
-		if (errors.length) { await tick(); errorSummary?.focus(); return; }
+		if (errors.length) {
+			if (errors.some(err => ADVANCED_FIELDS.has(err.field))) advancedOpen = true;
+			await tick(); errorSummary?.focus(); return;
+		}
 		const submitted = $state.snapshot(form);
 		const image = createImage(submitted);
 		busy = true;
@@ -265,7 +270,7 @@
 		</Select>
 	</Field>
 
-	<Disclosure title={t('Advanced')} description={t('Hostname, resource limits, permissions, devices, command and privileged mode')}>
+	<Disclosure title={t('Advanced')} description={t('Hostname, resource limits, permissions, devices, command and privileged mode')} bind:open={advancedOpen}>
 		<div class="group">
 			{#if ownNetwork(form.network)}
 				<Field id="create-hostname" label={t('Hostname')} help={t('Leave empty to use the container ID.')} error={fieldError('create-hostname')}>

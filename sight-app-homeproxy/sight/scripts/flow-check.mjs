@@ -29,7 +29,7 @@ await withAclUser(['sight-ui', 'sight-plugin-homeproxy'], async sid => {
 	for (const [o, m, p] of [['sight.homeproxy', 'singbox_get_features', {}], ['sight.homeproxy', 'acllist_read', { type: 'proxy_list' }], ['sight.homeproxy', 'node_latency', { nodes: [] }], ['sight.homeproxy', 'client_errors', {}], ['sight.homeproxy', 'client_status', {}], ['sight.homeproxy', 'core_task', {}], ['uci', 'get', { config: 'homeproxy' }]])
 		check((await ubus(sid, o, m, p))?.[0] === 0, `加上本包权限组后可调用 ${o}.${m}`);
 	const ping = params => ubus(sid, 'file', 'exec', { command: '/bin/ping', params });
-	check((await ping(['-4', '-c', '3', '-W', '1', '127.0.0.1']))?.[0] === 0 && denied(await ping(['-4', '-c', '300', '-W', '1', '127.0.0.1'])), '延迟测试只放行固定参数的 ping');
+	check((await ping(['-4', '-c', '3', '-W', '1', '--', '127.0.0.1']))?.[0] === 0 && denied(await ping(['-4', '-c', '300', '-W', '1', '--', '127.0.0.1'])), '延迟测试只放行固定参数的 ping');
 	/* 规则排序用 uci order（只暂存在这个临时会话里，会话随账号删除） */
 	const order = sh(`uci -X show homeproxy | grep -E '^homeproxy\\.[^.]+=' | cut -d. -f2 | cut -d= -f1`).trim().split('\n');
 	check((await ubus(sid, 'uci', 'order', { config: 'homeproxy', sections: order }))?.[0] === 0, '加上本包权限组后可调整 homeproxy 段顺序（uci order）');
@@ -530,6 +530,6 @@ try {
 		check(sh('uci get homeproxy.config.main_node').trim() === 'nil', '关闭代理写回 nil');
 	});
 } finally {
-	sh(`cp ${BACKUP} /etc/config/homeproxy; rm -f ${BACKUP} /www/sight-flow-sub.txt /etc/homeproxy/subscription_status.json; rm -rf /tmp/sight-homeproxy; /etc/init.d/homeproxy stop 2>/dev/null; true`);
+	sh(`cp ${BACKUP} /etc/config/homeproxy; rm -f ${BACKUP} /www/sight-flow-sub.txt /etc/homeproxy/subscription_status.json; rm -rf /var/run/sight-homeproxy; /etc/init.d/homeproxy stop 2>/dev/null; true`);
 }
 finish();

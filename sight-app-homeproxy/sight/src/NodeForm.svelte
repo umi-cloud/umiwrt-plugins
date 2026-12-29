@@ -1,5 +1,5 @@
 <script>
-	import { t, Input, Select, Checkbox, Field, FormSection, FormActions, ErrorSummary, Disclosure, DynamicList, Callout, Feedback } from '@sight/sdk';
+	import { t, useEditor, Input, Select, Checkbox, Field, FormSection, FormActions, ErrorSummary, Disclosure, DynamicList, Callout, Feedback } from '@sight/sdk';
 	import { createForm, showErrors } from './draft.svelte.js';
 	import { NODE_TYPES, QUIC_TYPES, SS_METHODS, VMESS_SECURITY, VLESS_FLOWS, UTLS, PACKET_ENCODINGS, SS_PLUGINS, SOCKS_VERSIONS, TUIC_CONGESTION, TUIC_RELAY, HY2_OBFS,
 		TRANSPORTS, nodeForm, planNode, validateNode, supported, hasTls, tlsRequired, hasTransport } from './node.js';
@@ -9,6 +9,9 @@
 	let { target, features = {}, locked = false, saving = false, onsubmit, oncancel } = $props();
 	const draft = createForm(() => nodeForm(target.raw));
 	const form = draft.value;
+	let drafts = $state({});
+	const hasDraftText = $derived(Object.values(drafts).some(v => v?.trim()));
+	useEditor(() => ({ dirty: hasDraftText }));
 	let errors = $state([]), summary = $state();
 	const fid = k => `hp-node-${k}`;
 	const err = k => errors.find(e => e.field === fid(k))?.text || '';
@@ -25,6 +28,11 @@
 	async function submit(event) {
 		event.preventDefault();
 		if (locked) return;
+		for (const [k, rawDraft] of Object.entries(drafts)) {
+			const v = rawDraft?.trim();
+			if (v && Array.isArray(form[k]) && !form[k].includes(v)) form[k] = [...form[k], v];
+			drafts[k] = '';
+		}
 		({ errors } = await showErrors(validateNode(form, features), fid, { summary, openAdvanced: () => advancedOpen = true }));
 		if (errors.length) return;
 		await onsubmit(planNode(form, target.id ? target.raw : {}));
@@ -46,7 +54,7 @@
 {/snippet}
 {#snippet many(key, label, placeholder, help = '')}
 	<Field id={fid(key)} {label} {help} error={err(key)}>
-		<DynamicList id={fid(key)} bind:values={form[key]} disabled={locked} {placeholder} spellcheck="false" autocomplete="off" aria-describedby={help ? `${fid(key)}-help` : undefined} />
+		<DynamicList id={fid(key)} bind:values={form[key]} bind:draft={drafts[key]} disabled={locked} {placeholder} spellcheck="false" autocomplete="off" aria-describedby={help ? `${fid(key)}-help` : undefined} />
 	</Field>
 {/snippet}
 
@@ -181,11 +189,12 @@
 		</Disclosure>
 	{/if}
 
-	<FormActions busy={saving} disabled={locked || (!draft.dirty && !!target.id)} {oncancel} saveLabel={target.id ? t('Save') : t('Add node')}
+	<FormActions busy={saving} disabled={locked || (!draft.dirty && !hasDraftText && !!target.id)} {oncancel} saveLabel={target.id ? t('Save') : t('Add node')}
 		description={t('Changes take effect when you save. If the device becomes unreachable, they roll back automatically.')} />
 </form>
 
 <style>
 	.pair { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: var(--sp-3); }
 	.pair-even { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-3); }
+	@container (max-width: 26rem) { .pair, .pair-even { grid-template-columns: 1fr; } }
 </style>

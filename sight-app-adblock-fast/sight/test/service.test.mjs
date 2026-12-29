@@ -18,6 +18,9 @@ test('状态：状态码归为运行/停止/失败/处理中，错误与警告�
 	assert.deepEqual(s.problems.map(p => [p.tone, p.code, p.info]), [['error', 'errorNothingToDo', ''], ['warning', 'warningDownloadTimeout', 'x']]);
 	assert.equal(readStatus({ data: { status: 'statusSuccess', entries: '123' } }).entries, 123);
 	assert.equal(readStatus({ data: { status: 'statusDownloading' } }).state, 'working');
+	assert.equal(readStatus({ data: { status: 'statusTriggerBootWait' } }).state, 'waiting');
+	assert.equal(readStatus({ data: { status: 'statusNoInstall' } }).state, 'failed');
+	assert.equal(readStatus({ data: { status: 'statusStopped' } }, { action_running: true }).state, 'working');
 	assert.equal(readStatus(undefined).state, 'stopped');
 	const paused = readStatus(undefined, { paused: true, remaining: 290, mem_available: 52428800 });
 	assert.deepEqual([paused.state, paused.paused, paused.remaining, paused.memAvailable], ['stopped', true, 290, 52428800]);
@@ -54,6 +57,7 @@ test('计划：只写改动；清空域名列表走删除；校验域名格式�
 test('自加列表：校验地址与重复，名称缺省取主机名；计划里新增与删除', () => {
 	const before = readConfig(CFG);
 	assert.deepEqual(validateList({ url: 'ftp://x/list', name: '' }, before.lists), { url: 'Enter an address starting with http:// or https://' });
+	assert.deepEqual(validateList({ url: 'http://[bad', name: '' }, before.lists), { url: 'Enter an address starting with http:// or https://' });
 	assert.deepEqual(validateList({ url: ' https://x/pro.txt ', name: '' }, before.lists), { url: 'This list is already added' });
 	assert.deepEqual(validateList({ url: 'https://lists.example.org/a.txt', name: 'x'.repeat(65) }, before.lists), { name: 'Use at most 64 characters' });
 	const added = newList({ url: ' https://lists.example.org/a.txt ', name: '', action: 'allow' });
@@ -73,7 +77,7 @@ test('内存估算：已开启列表体积的两倍加一个下载任务，体�
 	assert.deepEqual(listUsage([]), { count: 0, total: 0, need: 0, unknown: 0 });
 });
 
-test('检查与暂停经 sight.adblock-fast；关闭时先取消暂停，提前恢复后启动服务', async () => {
+test('检查、暂停与异步动作经 sight.adblock-fast；关闭时先取消暂停，提前恢复后后台启动服务', async () => {
 	const calls = [];
 	const client = { call: async (o, m, p) => { calls.push([o, m, p]); return m === 'check' ? { blocked: true, match: 'example.com' } : {}; } };
 	const svc = createAdblock(client, {});
@@ -83,20 +87,27 @@ test('检查与暂停经 sight.adblock-fast；关闭时先取消暂停，提前�
 	await svc.afterToggle(false);
 	assert.deepEqual(calls.map(c => [c[0], c[1], c[2]?.action ?? c[2]?.minutes ?? c[2]?.domain]), [
 		['sight.adblock-fast', 'check', 'ads.example.com'], ['sight.adblock-fast', 'pause', 15],
-		['sight.adblock-fast', 'resume', undefined], ['sight', 'setInitAction', 'start'],
-		['sight.adblock-fast', 'resume', undefined], ['sight', 'setInitAction', 'disable'], ['sight', 'setInitAction', 'stop'],
+		['sight.adblock-fast', 'resume', undefined], ['sight.adblock-fast', 'action', 'start'],
+		['sight.adblock-fast', 'resume', undefined], ['sight', 'setInitAction', 'disable'], ['sight.adblock-fast', 'action', 'stop'],
 	]);
 });
 
-test('启停与更新经宿主的 sight.setInitAction；未安装时返回 null', async () => {
+test('启停走异步 action、立即更新走 dl，setInitAction 失败抛出错误；未安装时返回 null', async () => {
 	const calls = [];
 	const client = { call: async (o, m, p) => { calls.push([o, m, p]); return {}; } };
 	const missing = Object.assign(new Error('nf'), { kind: 'status', status: 4 });
 	const svc = createAdblock(client, { load: async () => { throw missing; } });
 	assert.equal(await svc.load(), null);
+	calls.length = 0;
 	await svc.afterToggle(true);
 	await svc.update();
-	assert.deepEqual(calls.filter(c => c[0] === 'sight').map(c => c[2].action), ['enable', 'start', 'restart']);
+	assert.deepEqual(calls.map(c => [c[0], c[1], c[2]?.action]), [
+		['sight', 'setInitAction', 'enable'],
+		['sight.adblock-fast', 'action', 'start'],
+		['sight.adblock-fast', 'action', 'dl'],
+	]);
+	const failSvc = createAdblock({ call: async () => ({ result: false }) }, {});
+	await assert.rejects(failSvc.afterToggle(true), /Could not update/);
 });
 
 test('自动更新：读写与 LuCI 同格式的 crontab 行，其它任务原样保留', () => {

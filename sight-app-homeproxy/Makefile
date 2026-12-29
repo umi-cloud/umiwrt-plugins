@@ -21,10 +21,11 @@ define Package/sight-app-homeproxy
   SUBMENU:=Web Servers/Proxies
   TITLE:=HomeProxy (sing-box) for Sight
   PKGARCH:=all
-  # 启动项接口（sight 对象）与共享模块 sight.rpc 由 sight-ui 0.5.0 起提供
-  EXTRA_DEPENDS:=sight-ui (>=0.5.0)
+  # 共享模块 sight.rpc（ensure_run_dir / task_alive）要求 sight-ui >= 0.16.0，配置语法要求 sing-box >= 1.12.0
+  EXTRA_DEPENDS:=sight-ui (>=0.16.0), sing-box (>=1.12.0)
   DEPENDS:= \
 	+sing-box \
+	+ca-bundle \
 	+firewall4 \
 	+jsonfilter \
 	+kmod-nft-tproxy \
@@ -64,14 +65,30 @@ endef
 
 define Package/sight-app-homeproxy/postinst
 #!/bin/sh
-[ -n "$${IPKG_INSTROOT}" ] || /etc/init.d/rpcd reload
+if [ -z "$${IPKG_INSTROOT}" ]; then
+	/etc/init.d/rpcd reload
+	# 把新装入的 /etc/config/homeproxy 写入 config.md5，避免装包后首次保存不触发 procd 重载
+	/sbin/reload_config >/dev/null 2>&1 || true
+fi
 exit 0
 endef
 
-# 卸载后重载 rpcd，撤下本包注册的接口与权限
+# 卸载后撤下本包注册的接口与权限；彻底卸载（非升级）时清理防火墙 include 规则
 define Package/sight-app-homeproxy/postrm
 #!/bin/sh
-[ -n "$${IPKG_INSTROOT}" ] || /etc/init.d/rpcd reload
+if [ -z "$${IPKG_INSTROOT}" ]; then
+	if [ ! -e /etc/init.d/homeproxy ]; then
+		uci -q batch <<-EOF >/dev/null 2>&1
+			delete firewall.homeproxy_pre
+			delete firewall.homeproxy_forward
+			delete firewall.homeproxy_input
+			delete firewall.homeproxy_post
+			commit firewall
+		EOF
+		fw4 reload >/dev/null 2>&1 || true
+	fi
+	/etc/init.d/rpcd reload
+fi
 exit 0
 endef
 

@@ -57,14 +57,16 @@
 		errors = validateProject({ name: current.name, content }, [], false).map(x => ({ text: t(x.message), field: 'compose-content' }));
 		if (errors.length) { await tick(); summary?.focus(); return; }
 		saving = true;
-		const name = current.name, text = content;
+		const name = current.name, text = content, shouldApply = applyAfterSave;
+		let saved = false;
 		try {
 			await svc.composeWrite(name, text, false);
 			if (!alive) return;
 			baseline = text;
-			if (applyAfterSave) await run(name, 'up');
+			saved = true;
 		} catch (err) { if (alive) { errors = [{ text: errorText(err) }]; await tick(); summary?.focus(); } }
 		finally { if (alive) saving = false; }
+		if (saved && shouldApply && alive) await run(name, 'up');
 	}
 	async function create(e) {
 		e.preventDefault();
@@ -73,6 +75,7 @@
 		errors = validateProject({ name, content: draft.content }, projects.map(p => p.name)).map(x => ({ text: t(x.message), field: `compose-new-${x.field}` }));
 		if (errors.length) { await tick(); summary?.focus(); return; }
 		saving = true;
+		let createdStart = false;
 		try {
 			await svc.composeWrite(name, draft.content, true);
 			if (!alive) return;
@@ -82,9 +85,10 @@
 			await onreload?.();
 			if (!alive) return;
 			openName = name; content = baseline = text; fileState = 'ready'; errors = [];
-			if (start) await run(name, 'up');
+			createdStart = start;
 		} catch (err) { if (alive) { errors = [{ text: errorText(err) }]; await tick(); summary?.focus(); } }
 		finally { if (alive) saving = false; }
+		if (createdStart && alive) await run(name, 'up');
 	}
 	function request(kind, project) { removeVolumes = false; confirm = { kind, project }; }
 	async function onconfirm() {
@@ -94,6 +98,7 @@
 		await run(project.name, kind, volumes);
 	}
 
+	const fieldError = id => errors.find(e => e.field === id)?.text || '';
 	const stateBadge = p => ({ running: ['success', t('Running')], partial: ['info', t('Partly running')], stopped: ['neutral', t('Stopped')], empty: ['neutral', t('Not started')] }[p.state]);
 	const cells = p => [{ text: p.name }, { text: '' }, { text: p.containers.length ? t('%d of %d running', p.running, p.containers.length) : '-' }, { text: p.managed ? t('Saved in Sight') : p.workingDir || t('Created elsewhere') }];
 	const rowAttrs = p => ({ 'data-project': p.name, 'data-clickable': '', onclick: e => { if (!e.target.closest('button, a, input')) openProject(p); } });
@@ -127,7 +132,7 @@
 	{/if}
 </Dialog>
 
-<Card icon="container" flush>
+<Card flush>
 	<Toolbar label={t('Compose projects')} count={t('%d projects', projects.length)} live={false}>
 		{#snippet actions()}<Button variant="primary" size="compact" disabled={busy || compose?.available === false || !!compose?.error} onclick={openCreate} data-action="compose-new">{t('New project')}</Button>{/snippet}
 	</Toolbar>
@@ -167,8 +172,8 @@
 			{:else if fileState === 'ready'}
 				<form class="form" onsubmit={save} aria-label={t('Project file')} data-compose-form>
 					<ErrorSummary {errors} bind:this={summary} />
-					<Field id="compose-content" label="compose.yaml" help={t('Saved on the device. Changes take effect when the project is started again.')}>
-						<Textarea id="compose-content" bind:value={content} rows="18" spellcheck="false" disabled={saving || busy} aria-describedby="compose-content-help" />
+					<Field id="compose-content" label="compose.yaml" error={fieldError('compose-content')} help={t('Saved on the device. Changes take effect when the project is started again.')}>
+						<Textarea id="compose-content" bind:value={content} rows="18" spellcheck="false" disabled={saving || busy} aria-invalid={!!fieldError('compose-content')} aria-describedby={fieldError('compose-content') ? 'compose-content-help compose-content-error' : 'compose-content-help'} />
 					</Field>
 					<Checkbox bind:checked={applyAfterSave} disabled={saving || busy}>{t('Start the project with the saved file')}</Checkbox>
 					<FormActions busy={saving} disabled={busy || content === baseline} oncancel={() => { content = baseline; errors = []; }} description={current.modified ? t('Last saved %s', date(current.modified)) : ''} />
@@ -182,11 +187,11 @@
 	{#if creating}
 		<form class="form" onsubmit={create} aria-label={t('New project')} data-compose-new>
 			<ErrorSummary {errors} bind:this={summary} />
-			<Field id="compose-new-name" label={t('Project name')} help={t('Lowercase letters, digits, dashes and underscores. Containers are named after it.')}>
-				<Input id="compose-new-name" bind:value={draft.name} disabled={saving} spellcheck="false" autocomplete="off" placeholder="myapp" aria-describedby="compose-new-name-help" />
+			<Field id="compose-new-name" label={t('Project name')} error={fieldError('compose-new-name')} help={t('Lowercase letters, digits, dashes and underscores. Containers are named after it.')}>
+				<Input id="compose-new-name" bind:value={draft.name} disabled={saving} spellcheck="false" autocomplete="off" placeholder="myapp" aria-invalid={!!fieldError('compose-new-name')} aria-describedby={fieldError('compose-new-name') ? 'compose-new-name-help compose-new-name-error' : 'compose-new-name-help'} />
 			</Field>
-			<Field id="compose-new-content" label="compose.yaml" help={t('Paste the contents of the project’s compose.yaml. Compose checks it before it is saved.')}>
-				<Textarea id="compose-new-content" bind:value={draft.content} rows="18" spellcheck="false" disabled={saving} placeholder={EXAMPLE} aria-describedby="compose-new-content-help" />
+			<Field id="compose-new-content" label="compose.yaml" error={fieldError('compose-new-content')} help={t('Paste the contents of the project’s compose.yaml. Compose checks it before it is saved.')}>
+				<Textarea id="compose-new-content" bind:value={draft.content} rows="18" spellcheck="false" disabled={saving} placeholder={EXAMPLE} aria-invalid={!!fieldError('compose-new-content')} aria-describedby={fieldError('compose-new-content') ? 'compose-new-content-help compose-new-content-error' : 'compose-new-content-help'} />
 			</Field>
 			<Checkbox bind:checked={draft.start} disabled={saving}>{t('Start the project after saving')}</Checkbox>
 			<FormActions busy={saving} oncancel={closeCreate} saveLabel={t('Save')} />

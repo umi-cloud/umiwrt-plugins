@@ -1,0 +1,24 @@
+#!/bin/sh
+# 校验一次性容器终端令牌并立即删除令牌文件，再进入目标容器的 shell。
+# 令牌存放在 0700 目录下的 0600 文件中，不出现在 ttyd 进程命令行里。
+
+[ "$#" -eq 3 ] || exit 1
+sid="$1"
+cid="$2"
+got="$3"
+
+case "$sid" in
+	*[!a-f0-9]*) exit 1 ;;
+esac
+case "$cid" in
+	*[!a-f0-9]*) exit 1 ;;
+esac
+[ "${#sid}" -eq 16 ] && [ "${#cid}" -eq 64 ] || exit 1
+
+tokfile="/var/run/sight-docker/terminal/${sid}.token"
+[ -f "$tokfile" ] && [ ! -L "$tokfile" ] || exit 1
+IFS= read -r want < "$tokfile" || exit 1
+[ -n "$want" ] && [ "$got" = "$want" ] || exit 1
+
+rm -f "$tokfile"
+exec /usr/bin/docker exec -it "$cid" /bin/sh -c 'command -v bash >/dev/null 2>&1 && exec bash; exec sh'

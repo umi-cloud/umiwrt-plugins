@@ -1,15 +1,33 @@
 #!/bin/sh
-# 暂停广告过滤：停止 adblock-fast，等到 until 里的时刻后在仍开启时重新启动。
-# until 由 sight.adblock-fast 写入，期间可被改写（延长暂停）或删除（取消暂停：直接退出，不启动服务）。
+# 暂停广告过滤：停止 adblock-fast，按 /proc/uptime 单调秒等到 until 里的时刻后在仍开启时重新启动。
+# until 格式为 "<单调截止秒> <令牌>"，由 sight.adblock-fast 写入；取消或被新令牌替代时直接退出。
 
 DIR=/var/run/sight-adblock-fast
+[ -d "$DIR" ] && [ ! -L "$DIR" ] || exit 1
+
+uptime_sec() {
+	IFS=. read -r s _ < /proc/uptime
+	printf '%s' "${s:-0}"
+}
+
+trap 'exit 0' TERM INT
+
+read -r end token < "$DIR/until" 2>/dev/null || exit 0
+[ -n "$token" ] || exit 0
 echo $$ > "$DIR/pid"
+
 /etc/init.d/adblock-fast stop >/dev/null 2>&1
+
 while :; do
-	end=$(cat "$DIR/until" 2>/dev/null) || exit 0
-	[ "$(date +%s)" -lt "${end:-0}" ] || break
+	read -r end cur_token < "$DIR/until" 2>/dev/null || exit 0
+	[ "$cur_token" = "$token" ] || exit 0
+	[ "$(uptime_sec)" -lt "${end:-0}" ] || break
 	sleep 2
 done
+
+read -r end cur_token < "$DIR/until" 2>/dev/null || exit 0
+[ "$cur_token" = "$token" ] || exit 0
+[ "$(uptime_sec)" -lt "${end:-0}" ] && exit 0
 rm -f "$DIR/until" "$DIR/pid"
 [ "$(uci -q get adblock-fast.config.enabled)" = 1 ] && exec /etc/init.d/adblock-fast start >/dev/null 2>&1
 exit 0

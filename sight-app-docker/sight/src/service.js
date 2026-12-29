@@ -20,7 +20,10 @@ import { settingsOf, settingsPlan } from './settings.js';
 import { storageOf, diskChoices, mountTargetFor, migrationNetworks } from './storage.js';
 
 /* 启动项操作走宿主自带的 sight 对象（sight-ui ≥ 0.4.0，包依赖已约束） */
-const initAction = (client, name, action) => client.call('sight', 'setInitAction', { name, action });
+async function initAction(client, name, action) {
+	const r = await client.call('sight', 'setInitAction', { name, action });
+	if (r?.error || r?.result === false) throw new Error(r?.error || 'Could not update the Docker service');
+}
 
 export class DockerError extends Error {
 	constructor(message, code) { super(message); this.code = code; }
@@ -81,11 +84,11 @@ export function createDocker(client, uci) {
 			if (!version) return null;
 			if (version.code >= 300) return { reachable: false, error: version.body?.message || '' };
 			const soft = p => p.catch(e => ({ error: e?.message || String(e) }));
-			const [info, containers, images, df, networks, volumes, compose, checks, rootStatus] = await Promise.all([
+			/* 不在主列表加载时调用 /system/df，避免扫描磁盘阻塞单线程 rpcd；由存储页按需加载 */
+			const [info, containers, images, networks, volumes, compose, checks, rootStatus] = await Promise.all([
 				call('sight.docker', 'info'),
 				call('sight.docker.container', 'list', { query: { all: true } }),
 				call('sight.docker.image', 'list', {}),
-				call('sight.docker', 'df').catch(() => null),
 				soft(call('sight.docker.network', 'list', { query: {} })),
 				soft(call('sight.docker.volume', 'list', { query: {} })),
 				soft(sight('compose_list')),
@@ -94,18 +97,25 @@ export function createDocker(client, uci) {
 			]);
 			const shaped = shape(containers, images);
 			await resolveRefs(shaped.containers);
-			const vols = volumes.error ? volumes : volumesOf(volumes, df, shaped.containers);
+			const vols = volumes.error ? volumes : volumesOf(volumes, null, shaped.containers);
 			return {
 				reachable: true,
 				info: { version: info.ServerVersion || version.body?.Version || '', running: info.ContainersRunning ?? 0, total: info.Containers ?? 0, cpus: info.NCPU ?? null, memory: info.MemTotal ?? null, root: info.DockerRootDir || '', mirrors: info.RegistryConfig?.Mirrors || [] },
-				disk: df?.LayersSize ?? null,
-				storage: storageOf(df, shaped.images, shaped.containers, vols),
+				disk: null,
+				storage: storageOf(null, shaped.images, shaped.containers, vols),
+				rawVolumes: volumes.error ? null : volumes,
 				checks, rootStatus,
 				...shaped,
 				networks: networks.error ? networks : networksOf(networks, shaped.containers),
 				volumes: vols,
 				compose: compose.error ? compose : { available: compose.available, projects: projectsOf(compose.projects, shaped.containers) },
 			};
+		},
+		/** 按需读取 /system/df，仅供存储页统计镜像、容器可写层与卷占用 */
+		async loadStorage(images, containers, rawVolumes) {
+			const df = await call('sight.docker', 'df');
+			const vols = rawVolumes ? volumesOf(rawVolumes, df, containers) : [];
+			return { disk: df?.LayersSize ?? null, storage: storageOf(df, images, containers, vols), volumes: vols };
 		},
 		async action(id, action) {
 			if (!ACTIONS.includes(action)) throw new Error('Unknown action');
@@ -280,9 +290,15 @@ export function createDocker(client, uci) {
 			if (Object.keys(values).length) await uci.set('dockerd', base.section, values);
 			if (remove.length) await uci.remove('dockerd', base.section, remove);
 		},
-		/** 守护进程未运行时通过启动项启动 dockerd；改数据目录后须重启才生效 */
-		async startService() { await initAction(client, 'dockerd', 'start'); },
-		/** 重启后等守护进程重新可连（最多约 30 秒），避免页面先显示「未运行」 */
+		/** 守护进程启动/重启后等套接字可连（最多约 30 秒），避免页面先显示「未运行」 */
+		async startService() {
+			await initAction(client, 'dockerd', 'start');
+			for (let i = 0; i < 30; i++) {
+				const r = await probe(client, 'sight.docker', 'version').catch(() => null);
+				if (r && r.code < 300) return;
+				await new Promise(done => setTimeout(done, 1000));
+			}
+		},
 		async restartService() {
 			await initAction(client, 'dockerd', 'restart');
 			for (let i = 0; i < 30; i++) {

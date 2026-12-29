@@ -14,15 +14,22 @@
 					"core_task",
 					"node_latency",
 					"resources_get_version",
+					"resources_task",
 					"singbox_get_features",
 					"subscription_task"
 				]
 			},
 			"file": {
-				"/bin/ping -4 -c 3 -W 1 *": [
+				"/bin/ping -4 -c 3 -W 1 -- *": [
 					"exec"
 				],
 				"/etc/homeproxy/subscription_status.json": [
+					"read"
+				],
+				"/tmp/run/homeproxy/homeproxy.log": [
+					"read"
+				],
+				"/tmp/run/homeproxy/sing-box-c.log": [
 					"read"
 				],
 				"/var/run/homeproxy/homeproxy.log": [
@@ -45,6 +52,7 @@
 					"acllist_write",
 					"core_start",
 					"log_clean",
+					"resources_start",
 					"resources_update",
 					"subscription_start"
 				]

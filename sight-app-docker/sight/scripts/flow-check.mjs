@@ -52,7 +52,7 @@ const LIM = 'sight-flow-lim', UPD2 = 'sight-flow-upd2', BAD = 'sight-flow-bad', 
 const SICK = 'sight-flow-sick', HINT_IMAGE = 'sight-flow-hint:1', LIM_VOL = 'sight-flow-limvol', MVNET = 'sight-flow-mv';
 const MIG_ROOT = '/tmp/docker-flow-mig/', MIG_VOL = 'sight-flow-migvol', MIG_NET = 'sight-flow-mignet';
 const DISK2_IMG = '/root/sight-docker-disk2.img';
-const UPDATES = '/tmp/sight-docker/updates.json';
+const UPDATES = '/var/run/sight-docker/updates.json';
 const FLOW_ROOT = '/tmp/docker-flow/';
 const PRESETS = ['https://docker.1ms.run', 'https://docker.m.daocloud.io'];
 const LAN = '192.168.1.1';

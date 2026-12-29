@@ -30,7 +30,11 @@
 				]
 			},
 			"ubus": {
+				"sight": [
+					"setInitAction"
+				],
 				"sight.adblock-fast": [
+					"action",
 					"pause",
 					"resume"
 				]
