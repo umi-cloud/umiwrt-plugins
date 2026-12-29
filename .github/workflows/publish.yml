@@ -7,6 +7,7 @@ on:
     branches: [master]
     paths:
       - 'sight-app-*/**'
+      - 'sing-box/**'
       - 'scripts/**'
       - '.github/workflows/publish.yml'
   workflow_dispatch:

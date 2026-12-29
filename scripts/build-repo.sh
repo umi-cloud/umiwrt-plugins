@@ -11,16 +11,16 @@ key="$(mktemp)"
 trap 'rm -f "$key"' EXIT
 printf '%s\n' "$SIGN_KEY" > "$key"
 
-# 插件都是数据包（PKGARCH all），依赖只记入元数据，不需要其它 feed
+# 编出全部应用包与附带依赖包（如 sing-box），依赖只记入元数据，不需要其它 feed
 echo "src-link umiwrt_plugins $src" > feeds.conf
 ./scripts/feeds update umiwrt_plugins
 ./scripts/feeds install -a -p umiwrt_plugins
 make defconfig >/dev/null
 
-for dir in "$src"/sight-app-*/; do
-	pkg="$(basename "$dir")"
+for mf in "$src"/*/Makefile; do
+	pkg="$(basename "$(dirname "$mf")")"
 	echo "编译 $pkg"
-	make "package/$pkg/compile" >/dev/null 2>&1 || make "package/$pkg/compile" V=s
+	make -j"$(nproc)" "package/$pkg/compile" >/dev/null 2>&1 || make -j1 "package/$pkg/compile" V=s
 done
 
 sdk="$(python3 "$src/scripts/catalog.py" "$src" "$out/catalog.json")"
@@ -28,7 +28,7 @@ dest="$out/sdk$sdk"
 rm -rf "$dest"
 mkdir -p "$dest"
 mv "$out/catalog.json" "$dest/"
-cp bin/packages/*/umiwrt_plugins/sight-app-*.apk "$dest/"
+cp bin/packages/*/umiwrt_plugins/*.apk "$dest/"
 cd "$dest"
-"$apk" mkndx --root "$sdk_root" --keys-dir "$sdk_root" --allow-untrusted --sign "$key" --output packages.adb sight-app-*.apk
+"$apk" mkndx --root "$sdk_root" --keys-dir "$sdk_root" --allow-untrusted --sign "$key" --output packages.adb *.apk
 ls -l "$dest"
