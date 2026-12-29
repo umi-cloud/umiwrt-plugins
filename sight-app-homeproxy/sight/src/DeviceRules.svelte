@@ -74,6 +74,7 @@
 <style>
 	.hints { padding-left: var(--sp-5); display: flex; flex-direction: column; gap: var(--sp-1); }
 	.rules { list-style: none; margin: 0; padding: 0; }
-	.rules li { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); flex-wrap: wrap; padding: var(--sp-3) 0; border-top: 1px solid var(--border-color); }
+	.rules li { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); flex-wrap: wrap; padding: var(--sp-3) 0; border-top: 1px solid var(--border-subtle); }
 	.rules li:first-child { border-top: 0; padding-top: 0; }
+	.rules li:last-child { padding-bottom: 0; }
 </style>

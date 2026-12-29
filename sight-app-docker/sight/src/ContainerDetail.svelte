@@ -65,7 +65,7 @@
 		{ label: t('Image'), value: container.image, mono: true },
 		{ label: t('Status'), value: container.status },
 		...(config?.health ? [{ label: t('Health'), value: HEALTH[config.health]?.() || config.health }] : []),
-		{ label: t('Ports'), value: container.ports.join(', ') || t('None published'), mono: !!container.ports.length },
+		{ label: t('Port mappings'), value: container.ports.join(', ') || t('None published'), mono: !!container.ports.length },
 		{ label: t('Network'), value: config?.network || '-' },
 		...(config?.addresses?.length ? [{ label: t('IP address'), value: config.addresses.map(a => [a.ip, a.ip6].filter(Boolean).join(' / ') + (config.addresses.length > 1 ? ` (${a.network})` : '')).join(', '), mono: true }] : []),
 		...(config?.restartCount ? [{ label: t('Restarts'), value: String(config.restartCount) }] : []),

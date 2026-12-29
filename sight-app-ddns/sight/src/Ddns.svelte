@@ -197,22 +197,24 @@
 						{@const next = nextCheck(s.status)}
 						<Card flush>
 							<div class="domain" data-ddns={s.name} data-state={state}>
-								<div class="domain-head">
-									<div class="domain-title">
-										<strong>{s.domain || s.name}</strong>
-										<span class="muted">{s.provider === 'custom' ? t('Custom provider') : s.provider}{s.ipv6 ? ' · IPv6' : ''}</span>
+								<div class="domain-body">
+									<div class="domain-head">
+										<div class="domain-title">
+											<strong>{s.domain || s.name}</strong>
+											<span class="muted">{s.provider === 'custom' ? t('Custom provider') : s.provider}{s.ipv6 ? ' · IPv6' : ''}</span>
+										</div>
+										<Badge tone={STATES[state][0]}>{t(STATES[state][1])}</Badge>
 									</div>
-									<Badge tone={STATES[state][0]}>{t(STATES[state][1])}</Badge>
+									<dl class="facts">
+										<div><dt>{t('Current public address')}</dt><dd class="mono" data-current>{here?.ip || (here?.loading ? t('Detecting…') : '-')}</dd></div>
+										<div><dt>{t('Domain points to')}</dt><dd class="points"><span class="mono">{registeredList(s.status?.ip).join(', ') || '-'}</span>
+											{#if s.enabled}<Badge tone={MATCHES[match][0]} data-match={match}>{t(MATCHES[match][1])}</Badge>{/if}</dd></div>
+										<div><dt>{t('Last update')}</dt><dd>{s.status?.last_update || t('Never')}</dd></div>
+										<div><dt>{t('Next check')}</dt><dd data-next>{next.text ? t(next.text) : (next.value || '-')}</dd></div>
+									</dl>
 								</div>
-								<dl class="facts">
-									<div><dt>{t('Current public address')}</dt><dd class="mono" data-current>{here?.ip || (here?.loading ? t('Detecting…') : '-')}</dd></div>
-									<div><dt>{t('Domain points to')}</dt><dd class="points"><span class="mono">{registeredList(s.status?.ip).join(', ') || '-'}</span>
-										{#if s.enabled}<Badge tone={MATCHES[match][0]} data-match={match}>{t(MATCHES[match][1])}</Badge>{/if}</dd></div>
-									<div><dt>{t('Last update')}</dt><dd>{s.status?.last_update || t('Never')}</dd></div>
-									<div><dt>{t('Next check')}</dt><dd data-next>{next.text ? t(next.text) : (next.value || '-')}</dd></div>
-								</dl>
 								<div class="domain-actions">
-									<Button size="compact" variant="primary" disabled={!!running || state === 'off' || state === 'paused'}
+									<Button size="compact" disabled={!!running || state === 'off' || state === 'paused'}
 										title={state === 'paused' ? t('Turn on automatic updates first') : state === 'off' ? t('This domain is turned off') : undefined}
 										onclick={() => immediate(s.name, () => svc.run(s.name, 'start'), t('Update started for %s', s.domain || s.name))}>{running === s.name ? t('Updating…') : t('Update now')}</Button>
 									{#if s.status?.pid}
@@ -338,7 +340,8 @@
 <style lang="less">
 	.stack { display: flex; flex-direction: column; gap: var(--sp-5); }
 	.domains { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 22rem), 1fr)); gap: var(--sp-4); }
-	.domain { display: flex; flex-direction: column; gap: var(--sp-4); padding: var(--sp-5); }
+	.domain { display: flex; flex-direction: column; height: 100%; }
+	.domain-body { display: flex; flex-direction: column; gap: var(--sp-4); padding: var(--sp-5); }
 	.domain-head { display: flex; align-items: flex-start; gap: var(--sp-3); }
 	.domain-title { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 	.domain-title strong { font-size: var(--fs-lg); color: var(--heading-color); overflow-wrap: anywhere; }
@@ -349,7 +352,7 @@
 	.source { display: flex; flex-direction: column; gap: var(--sp-2); }
 	.hint { margin: 0; font-size: var(--fs-sm); line-height: var(--lh-body); color: var(--text-muted); }
 	.every { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 9rem); gap: var(--sp-2); }
-	.domain-actions { display: flex; flex-wrap: wrap; gap: var(--sp-2); padding-top: var(--sp-3); border-top: 1px solid var(--border-color); }
+	.domain-actions { margin-top: auto; display: flex; flex-wrap: wrap; gap: var(--sp-2); padding: var(--sp-3) var(--sp-5); background: var(--surface-muted); border-top: 1px solid var(--border-subtle); }
 	.picker { display: flex; flex-direction: column; gap: var(--sp-3); }
 	.chosen { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); padding: var(--sp-3) var(--sp-4); border-radius: var(--radius-lg); background: var(--surface-muted); font-size: var(--fs-sm); }
 	.form { display: flex; flex-direction: column; gap: var(--sp-5); }

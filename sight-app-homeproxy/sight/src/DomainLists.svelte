@@ -43,14 +43,21 @@
 	{:else if !lists}<Feedback tone="loading" message={t('Loading…')} compact />
 	{:else}
 		<form class="hp-form" onsubmit={save} aria-label={t('Custom domains')} data-hp-domains>
-			<Field id="hp-proxy-domains" label={t('Always use the proxy')} help={t('Domains containing this text go through the proxy even when the rules would send them direct. example.com also matches example.com.cn.')}>
-				<DynamicList id="hp-proxy-domains" bind:values={lists.proxy_list} bind:draft={drafts.proxy_list} disabled={locked} placeholder="example.com" spellcheck="false" autocomplete="off" aria-describedby="hp-proxy-domains-help" />
-			</Field>
-			<Field id="hp-direct-domains" label={t('Always go direct')} help={t('Domains containing this text never use the proxy.')}>
-				<DynamicList id="hp-direct-domains" bind:values={lists.direct_list} bind:draft={drafts.direct_list} disabled={locked} placeholder="example.com" spellcheck="false" autocomplete="off" aria-describedby="hp-direct-domains-help" />
-			</Field>
+			<div class="domain-grid">
+				<Field id="hp-proxy-domains" label={t('Always use the proxy')} help={t('Domains containing this text go through the proxy even when the rules would send them direct. example.com also matches example.com.cn.')}>
+					<DynamicList id="hp-proxy-domains" bind:values={lists.proxy_list} bind:draft={drafts.proxy_list} disabled={locked} placeholder="example.com" spellcheck="false" autocomplete="off" aria-describedby="hp-proxy-domains-help" />
+				</Field>
+				<Field id="hp-direct-domains" label={t('Always go direct')} help={t('Domains containing this text never use the proxy.')}>
+					<DynamicList id="hp-direct-domains" bind:values={lists.direct_list} bind:draft={drafts.direct_list} disabled={locked} placeholder="example.com" spellcheck="false" autocomplete="off" aria-describedby="hp-direct-domains-help" />
+				</Field>
+			</div>
 			{#if error}<Feedback tone="error" message={error} compact />{/if}
 			<FormActions {busy} disabled={locked || !dirty} description={data.enabled ? t('Saving reloads HomeProxy, which interrupts the proxy for a few seconds.') : t('Takes effect the next time the proxy is turned on.')} />
 		</form>
 	{/if}
 </Card>
+
+<style>
+	.domain-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-5); align-items: start; }
+	@container (max-width: 44rem) { .domain-grid { grid-template-columns: 1fr; } }
+</style>

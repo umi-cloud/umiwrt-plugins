@@ -157,10 +157,6 @@
 			{/if}
 		</Card>
 
-		{#if data.config.enabled}
-			<DomainCheck {svc} allowed={form.allowed} blocked={form.blocked} disabled={locked} onadd={addRule} />
-		{/if}
-
 		<form class="stack" onsubmit={save} aria-label={t('Ad blocking settings')}>
 			<ErrorSummary {errors} bind:this={summary} />
 			<Card icon="logs" title={t('Block-lists')}>
@@ -205,6 +201,10 @@
 			</Card>
 		</form>
 
+		{#if data.config.enabled}
+			<DomainCheck {svc} allowed={form.allowed} blocked={form.blocked} disabled={locked} onadd={addRule} />
+		{/if}
+
 		<Schedule />
 
 		{#if adding}
@@ -233,12 +233,17 @@
 	.pause { display: inline-flex; align-items: center; gap: var(--sp-2); }
 	.add { display: flex; flex-direction: column; gap: var(--sp-4); }
 	.usage { margin-top: var(--sp-2); }
-	.lists { list-style: none; margin: var(--sp-3) 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr)); gap: var(--sp-2) var(--sp-4); }
-	.lists li { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
+	.lists { list-style: none; margin: var(--sp-3) 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 19rem), 1fr)); gap: var(--sp-2); }
+	.lists li {
+		display: flex; align-items: center; gap: var(--sp-2); min-width: 0;
+		padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-3); border-radius: var(--radius-lg);
+		background: var(--surface-muted); border: 1px solid var(--border-subtle);
+	}
 	.lists li > :global(:first-child) { min-width: 0; }
 	.lists :global(.remove) { margin-left: auto; flex: none; --icon-size: 1rem; --icon-color: var(--text-muted); }
 	.list-name { color: var(--heading-color); }
 	.meta { margin-left: var(--sp-2); font-size: var(--fs-xs); }
-	.fields { display: flex; flex-direction: column; gap: var(--sp-4); margin-bottom: var(--sp-4); }
+	.fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-5); align-items: start; margin-bottom: var(--sp-4); }
+	@container (max-width: 44rem) { .fields { grid-template-columns: 1fr; } }
 	.muted { margin: 0; color: var(--text-muted); font-size: var(--fs-sm); }
 </style>

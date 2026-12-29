@@ -107,8 +107,9 @@
 	.intro { display: flex; align-items: center; gap: var(--sp-4); flex-wrap: wrap; }
 	.intro p { flex: 1 1 20rem; }
 	.sessions { list-style: none; margin: 0; padding: 0; }
-	.sessions li { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-3) 0; border-top: 1px solid var(--border-color); flex-wrap: wrap; }
+	.sessions li { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-3) 0; border-top: 1px solid var(--border-subtle); flex-wrap: wrap; }
 	.sessions li:first-child { border-top: 0; padding-top: 0; }
+	.sessions li:last-child { padding-bottom: 0; }
 	.copy { flex: 1 1 16rem; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 	.copy strong { color: var(--heading-color); font-weight: var(--fw-semibold); }
 	.muted { margin: 0; color: var(--text-muted); font-size: var(--fs-sm); }

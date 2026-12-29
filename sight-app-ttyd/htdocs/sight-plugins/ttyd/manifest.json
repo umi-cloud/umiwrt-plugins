@@ -1,7 +1,7 @@
 {
 	"id": "ttyd",
 	"sdk": 1,
-	"version": "1.0.0+e9f431b0",
+	"version": "1.0.0+2f395a95",
 	"path": "/ttyd",
 	"title": "Terminal",
 	"description": "Open a command line on the router in a browser tab.",

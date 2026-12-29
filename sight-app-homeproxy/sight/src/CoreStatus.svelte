@@ -91,14 +91,16 @@
 		{/if}
 	</Card>
 	<Card title={t('Supported features')}>
-		{#each CORE_FEATURES as f}
-			{@const ok = !!data.features[f]}
-			<div data-feature={f} data-ok={ok ? 'yes' : 'no'}>
-				<SettingRow id="hp-feature-{f}" label={featureLabel(f)} description={featureHint(f, ok)}>
-					<span class="feature"><Badge tone={ok ? 'success' : 'danger'}>{ok ? t('Available') : t('Missing')}</Badge></span>
-				</SettingRow>
-			</div>
-		{/each}
+		<div class="rows">
+			{#each CORE_FEATURES as f}
+				{@const ok = !!data.features[f]}
+				<div data-feature={f} data-ok={ok ? 'yes' : 'no'}>
+					<SettingRow id="hp-feature-{f}" label={featureLabel(f)} description={featureHint(f, ok)}>
+						<span class="feature"><Badge tone={ok ? 'success' : 'danger'}>{ok ? t('Available') : t('Missing')}</Badge></span>
+					</SettingRow>
+				</div>
+			{/each}
+		</div>
 	</Card>
 </div>
 
@@ -111,4 +113,7 @@
 	.danger { color: var(--status-danger-text); }
 	.note { margin-top: var(--sp-3); }
 	.feature { display: flex; justify-content: flex-end; }
+	.rows > div { padding: var(--sp-3) 0; border-top: 1px solid var(--border-subtle); }
+	.rows > div:first-child { border-top: 0; padding-top: 0; }
+	.rows > div:last-child { padding-bottom: 0; }
 </style>

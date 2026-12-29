@@ -15,15 +15,20 @@
 <Card title={t('Routing rule data')}>
 	<p class="hp-note lead">{t('Address and domain lists that decide what goes direct. Updating downloads the latest lists.')}</p>
 	{#if resources.error}<Feedback tone="error" message={t('Rule data versions could not be read: %s', resources.error)} onretry={() => resources.load()} compact />{/if}
-	{#each RESOURCES as r}
-		<div data-resource={r}>
-			<SettingRow id="hp-resource-{r}" label={resourceLabel(r)} description={status(r)}>
-				<Button size="compact" disabled={locked || !!resources.busy} onclick={() => resources.update(r)}>{resources.busy === r ? t('Updating…') : t('Update')}</Button>
-			</SettingRow>
-		</div>
-	{/each}
+	<div class="rows">
+		{#each RESOURCES as r}
+			<div data-resource={r}>
+				<SettingRow id="hp-resource-{r}" label={resourceLabel(r)} description={status(r)}>
+					<Button size="compact" disabled={locked || !!resources.busy} onclick={() => resources.update(r)}>{resources.busy === r ? t('Updating…') : t('Update')}</Button>
+				</SettingRow>
+			</div>
+		{/each}
+	</div>
 </Card>
 
 <style>
 	.lead { margin-bottom: var(--sp-3); }
+	.rows > div { padding: var(--sp-3) 0; border-top: 1px solid var(--border-subtle); }
+	.rows > div:first-child { border-top: 0; padding-top: 0; }
+	.rows > div:last-child { padding-bottom: 0; }
 </style>

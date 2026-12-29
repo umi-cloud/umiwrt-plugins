@@ -274,7 +274,7 @@
 		return [u.cpu == null ? '…' : `${u.cpu.toFixed(1)}%`, u.memory ? fmtBytes(u.memory.used) : ''].filter(Boolean).join(' · ');
 	};
 	const containerCells = c => [{ text: c.name }, { text: '' }, { text: usageText(c), nowrap: true }, { text: c.ports.join(', ') || '-', mono: !!c.ports.length }, { text: c.status }];
-	const containerHeaders = $derived([t('Container'), t('State'), t('CPU · memory'), t('Ports'), t('Status')]);
+	const containerHeaders = $derived([t('Container'), t('State'), t('CPU · memory'), t('Port mappings'), t('Runtime status')]);
 	const linkOf = c => portLinks(c.publish, hostname)[0];
 	const imageCells = i => [{ text: i.tags.join(', ') || t('(untagged)'), strong: true }, { text: short(i.id), mono: true }, { text: fmtBytes(i.size) }, { text: date(i.created) }, { text: i.containers ? t('%d containers', i.containers) : t('Unused') }];
 	const TITLES = {
