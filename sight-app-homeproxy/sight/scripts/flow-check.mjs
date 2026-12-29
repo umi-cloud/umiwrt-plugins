@@ -60,7 +60,7 @@ const bySection = (type, label) => sh(`uci -X show homeproxy | grep -E "^homepro
 try {
 	await browser(async ({ page, waitFor, fill, clickText, go, apply, confirmDialog, screenshot }) => {
 		section('HomeProxy');
-		const hpTab = async tab => { await go(`#/homeproxy?tab=${tab}`, `!!document.querySelector('[data-homeproxy]') && document.querySelector('.workspace-tabs [aria-selected=true]')?.id.endsWith('-tab-${['nodes', 'routing', 'rules', 'devices', 'subscriptions', 'core', 'logs'].indexOf(tab)}')`); };
+		const hpTab = async tab => { const map = { rules: 'routing', core: 'maintenance', logs: 'maintenance' }; const target = map[tab] || tab; await go(`#/homeproxy?tab=${tab}`, `!!document.querySelector('[data-homeproxy]') && document.querySelector('.workspace-tabs [aria-selected=true]')?.id.endsWith('-tab-${['nodes', 'subscriptions', 'routing', 'devices', 'maintenance'].indexOf(target)}')`); };
 		/* 在容器里直接改过配置后重载页面，让页面读到新配置 */
 		const reloadPage = async tab => { await page.evaluate(`location.reload()`); await new Promise(r => setTimeout(r, 1500)); await waitFor(`!!document.querySelector('[data-homeproxy]')`, '重载页面'); await hpTab(tab); };
 		await go('#/homeproxy', `!!document.querySelector('[data-homeproxy]')`);
@@ -78,8 +78,8 @@ try {
 		check(await page.evaluate(`document.querySelector('[data-node="sighttest"] [data-latency]').textContent.trim() === 'Refused'`), '测试延迟按 TCP 连接节点端口，端口未开放时显示拒绝连接');
 		await waitFor(`document.querySelector('[data-hp-sort]')?.value === 'latency'`, '按延迟排序');
 		check(await page.evaluate(`document.querySelector('[data-node="sighttest"] [data-latency]').dataset.tone === 'failed'`), '测完自动按延迟排序，失败结果标为红色');
-		/* 不带 tab 的地址（侧栏入口）回到节点分区 */
-		await go('#/homeproxy?tab=logs', `document.querySelector('.workspace-tabs [aria-selected=true]')?.id.endsWith('-tab-6')`);
+		/* 不带 tab 的地址（侧栏入口）回到节点分区；旧 tab 书签映射到对应新分区 */
+		await go('#/homeproxy?tab=logs', `document.querySelector('.workspace-tabs [aria-selected=true]')?.id.endsWith('-tab-4')`);
 		await go('#/homeproxy', `document.querySelector('.workspace-tabs [aria-selected=true]')?.id.endsWith('-tab-0')`);
 		check(true, '从其它分区回到 HomeProxy 入口时显示节点分区');
 
@@ -131,7 +131,7 @@ try {
 		sh(`uci set homeproxy.${manual}.tcp_fast_open=1; uci set homeproxy.${manual}.tls_min_version=1.2; uci commit homeproxy`);
 		await reloadPage('nodes');
 		await waitFor(`!!document.querySelector('[data-node="${manual}"]')`, '手工节点行');
-		await page.evaluate(`document.querySelector('[data-node="${manual}"] td').click()`);
+		await page.evaluate(`(document.querySelector('[data-node="${manual}"] .node-main') || document.querySelector('[data-node="${manual}"] td')).click()`);
 		await waitFor(`document.getElementById('hp-node-label')?.value === 'Sight Manual'`, '整行点开编辑');
 		check(await page.evaluate(`!document.querySelector('${drawer} .callout')`), '手工节点编辑时没有订阅覆盖提示');
 		await fill({ 'hp-node-transport': 'grpc' });
@@ -475,7 +475,7 @@ try {
 		await screenshot('homeproxy-diagnosis');
 		await clickText('[data-hp-diagnosis] button', 'View log');
 		await waitFor(`/wrong client configuration detected/.test(document.querySelector('pre.log')?.textContent || '')`, '诊断直达日志');
-		check(await page.evaluate(`document.querySelector('.workspace-tabs [aria-selected=true]')?.id.endsWith('-tab-6')`), '「查看日志」切到日志分区的服务日志');
+		check(await page.evaluate(`document.querySelector('.workspace-tabs [aria-selected=true]')?.id.endsWith('-tab-4')`), '「查看日志」切到维护分区的服务日志');
 		sh(`uci set homeproxy.sighttest.type=socks; uci -q delete homeproxy.sighttest.shadowsocks_encrypt_method; uci -q delete homeproxy.sighttest.password; uci commit homeproxy; /etc/init.d/homeproxy restart >/dev/null 2>&1; true`);
 		await reloadPage('logs');
 		check(await page.evaluate(`!document.querySelector('[data-hp-diagnosis]')`), '恢复后不再显示启动失败原因');

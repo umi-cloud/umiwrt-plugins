@@ -6,8 +6,8 @@
  * 关闭代理即 main_node = 'nil'；自定义分流模式下主节点不生效，开关对应 routing.default_outbound。服务端不在页面范围内。
  */
 import { probe, readFile, isIPv4, isHostname, isMac, toList as list, ignoreNotFound } from '@sight/sdk/lib';
-import { OFF, SAME, CUSTOM, DEFAULT_MODE, DEFAULT_DNS, DEFAULT_CHINA_DNS, DEFAULT_COMMON_PORTS, DEFAULT_LOG_LEVEL, LOGS, SITES, ACCESS, DEVICE_RULES, RESOURCES, DOMAIN_LISTS, LOG_LEVELS } from './constants.js';
-import { planRouting, planTraffic, leaveCustomNode } from './traffic.js';
+import { OFF, SAME, URLTEST, CUSTOM, DEFAULT_MODE, PROXY_MODES, DEFAULT_PROXY_MODE, DEFAULT_AUTO_UPDATE_TIME, DEFAULT_DNS, DEFAULT_CHINA_DNS, DEFAULT_COMMON_PORTS, DEFAULT_LOG_LEVEL, LOGS, SITES, ACCESS, DEVICE_RULES, RESOURCES, DOMAIN_LISTS, LOG_LEVELS } from './constants.js';
+import { planRouting, planTraffic, leaveCustomNode, validateMainUrltest, planMainUrltest } from './traffic.js';
 import { parseDomains, validDomains, changedLists, updateResult } from './resources.js';
 import { parsePing } from './latency.js';
 import { diagnose } from './diagnose.js';
@@ -34,13 +34,19 @@ export function shape(cfg, services) {
 	const instance = services?.homeproxy?.instances?.['sing-box-c'];
 	const mode = config.routing_mode || DEFAULT_MODE, custom = shapeCustom(cfg);
 	const macs = key => list(control[key]).map(m => m.toUpperCase());
+	const urltestNodes = list(config.main_urltest_nodes).filter(id => nodeIds.has(id));
+	const rawHour = String(sub.auto_update_time ?? '').trim();
+	const autoUpdateTime = /^\d+$/.test(rawHour) && Number(rawHour) >= 0 && Number(rawHour) <= 23 ? String(Number(rawHour)) : DEFAULT_AUTO_UPDATE_TIME;
 	return {
 		/* 自定义模式下客户端是否启动取决于默认出站 */
 		enabled: mode === CUSTOM ? custom.defaultOutbound !== OFF : !!mainNode, mainNode, mode, nodes, custom,
+		proxyMode: PROXY_MODES.includes(config.proxy_mode) ? config.proxy_mode : DEFAULT_PROXY_MODE,
 		/* 关闭代理时记住的主节点（config.sight_last_node，HomeProxy 不读这个键），再打开时沿用；节点已不存在则忽略 */
-		lastNode: nodeIds.has(config.sight_last_node) ? config.sight_last_node : '',
-		/* 主节点为自动选择时参与测速的节点 */
-		urltestNodes: list(config.main_urltest_nodes).filter(id => nodeIds.has(id)),
+		lastNode: config.sight_last_node === URLTEST && urltestNodes.length >= 2 ? URLTEST : nodeIds.has(config.sight_last_node) ? config.sight_last_node : '',
+		/* 主节点为自动选择时参与测速的节点与参数 */
+		urltestNodes,
+		urltestInterval: config.main_urltest_interval || '',
+		urltestTolerance: config.main_urltest_tolerance || '',
 		used: [...nodesInUse(cfg)],
 		/* 后端缺省为 nil（UDP 直连），不是 same */
 		udpNode: config.main_udp_node || OFF,
@@ -56,7 +62,7 @@ export function shape(cfg, services) {
 		logLevel: config.log_level || DEFAULT_LOG_LEVEL,
 		ipv6: config.ipv6_support === '1',
 		subscriptions: list(sub.subscription_url),
-		autoUpdate: sub.auto_update === '1', viaProxy: sub.update_via_proxy === '1',
+		autoUpdate: sub.auto_update === '1', autoUpdateTime, viaProxy: sub.update_via_proxy === '1', allowInsecure: sub.allow_insecure === '1',
 		/* 订阅设置里的「允许不安全」「包编码」同样作用于手工导入（与上游 HomeProxy 一致） */
 		importSettings: { allowInsecure: sub.allow_insecure === '1', packetEncoding: sub.packet_encoding || 'xudp' },
 		filter: { mode: FILTER_MODES.includes(sub.filter_nodes) ? sub.filter_nodes : 'disabled', keywords: list(sub.filter_keywords), userAgent: sub.user_agent || '' },
@@ -153,6 +159,12 @@ export function createHomeProxy(client, uci) {
 
 		/* --- 开关与主节点 --- */
 		async useNode(id) { await uci.set(CONFIG, 'config', { main_node: id }); },
+		/** 启用主节点自动选最快（URLTest）并写入候选节点与测速参数 */
+		async useUrltest(form, nodes) {
+			const errs = validateMainUrltest(form, nodes);
+			if (errs.length) throw new Error(errs[0].msg);
+			await apply('config', planMainUrltest(form));
+		},
 		/** 关闭时记住当前主节点，再打开时沿用（页面按 data.lastNode 取） */
 		async turnOff(current) { await uci.set(CONFIG, 'config', current ? { main_node: OFF, sight_last_node: current } : { main_node: OFF }); },
 		setCustomPower,
@@ -239,8 +251,15 @@ export function createHomeProxy(client, uci) {
 			if (urls.length) await uci.set(CONFIG, 'subscription', { subscription_url: urls });
 			else await drop('subscription', ['subscription_url']);
 		},
-		async saveSubscriptionOptions({ autoUpdate, viaProxy }) {
-			await uci.set(CONFIG, 'subscription', { auto_update: autoUpdate ? '1' : '0', update_via_proxy: viaProxy ? '1' : '0' });
+		async saveSubscriptionOptions({ autoUpdate, autoUpdateTime, viaProxy, allowInsecure }) {
+			const values = { auto_update: autoUpdate ? '1' : '0', update_via_proxy: viaProxy ? '1' : '0' };
+			if (autoUpdateTime !== undefined) {
+				const hour = Number(autoUpdateTime);
+				if (!Number.isInteger(hour) || hour < 0 || hour > 23) throw new Error('Invalid update hour');
+				values.auto_update_time = String(hour);
+			}
+			if (typeof allowInsecure === 'boolean') values.allow_insecure = allowInsecure ? '1' : '0';
+			await uci.set(CONFIG, 'subscription', values);
 		},
 		async saveFilter(f) {
 			const errs = validateFilter(f);

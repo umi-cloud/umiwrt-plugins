@@ -17,7 +17,9 @@ test('整形：main_node 为 nil 即关闭；节点无标签用节名；服务�
 	assert.deepEqual([d.udpNode, d.dnsServer, d.chinaDnsServer, d.ports, d.logLevel, d.ipv6], ['nil', '8.8.8.8', '223.5.5.5', 'all', 'warn', false]);
 	assert.deepEqual([d.lastNode, d.urltestNodes, d.importSettings.packetEncoding], ['', [], 'xudp']);
 	const remembered = shape({ ...cfg, config: { main_node: 'nil', sight_last_node: 'n2', main_urltest_nodes: ['n1', 'gone'] } }, {});
-	assert.deepEqual([remembered.lastNode, remembered.urltestNodes], ['n2', ['n1']]);
+	assert.deepEqual([remembered.lastNode, remembered.urltestNodes, remembered.proxyMode, remembered.autoUpdateTime], ['n2', ['n1'], 'redirect_tproxy', '2']);
+	const rememberedUrltest = shape({ ...cfg, config: { main_node: 'nil', sight_last_node: 'urltest', main_urltest_nodes: ['n1', 'n2'], main_urltest_interval: '120', main_urltest_tolerance: '40', proxy_mode: 'tun' } }, {});
+	assert.deepEqual([rememberedUrltest.lastNode, rememberedUrltest.proxyMode, rememberedUrltest.urltestInterval, rememberedUrltest.urltestTolerance], ['urltest', 'tun', '120', '40']);
 	assert.equal(shape({ ...cfg, config: { main_node: 'nil', sight_last_node: 'gone' } }, {}).lastNode, '');
 	const off = shape({ ...cfg, config: { main_node: 'nil' } }, {});
 	assert.deepEqual([off.enabled, off.mainNode, off.mode, off.running], [false, '', 'bypass_mainland_china', false]);
@@ -27,10 +29,10 @@ test('整形：main_node 为 nil 即关闭；节点无标签用节名；服务�
 test('整形：名单（MAC 统一大写）、端口、IPv6、导入设置、过滤', () => {
 	const d = shape({ ...cfg, config: { routing_port: '443,8000-9000', ipv6_support: '1', log_level: 'debug' }, infra: { common_port: '80,443' },
 		control: { lan_proxy_mode: 'listed_only', lan_proxy_mac_addrs: ['aa:bb:cc:dd:ee:ff'], lan_direct_mac_addrs: 'aa:aa:aa:aa:aa:aa', lan_gaming_mode_mac_addrs: ['aa:00:00:00:00:01'] },
-		subscription: { ...cfg.subscription, auto_update: '1', allow_insecure: '1', packet_encoding: 'xudp', filter_nodes: 'blacklist', filter_keywords: '到期' } }, {});
+		subscription: { ...cfg.subscription, auto_update: '1', auto_update_time: '4', allow_insecure: '1', packet_encoding: 'xudp', filter_nodes: 'blacklist', filter_keywords: '到期' } }, {});
 	assert.deepEqual(d.access, { mode: 'listed_only', proxyMacs: ['AA:BB:CC:DD:EE:FF'], directMacs: ['AA:AA:AA:AA:AA:AA'], gamingMacs: ['AA:00:00:00:00:01'], globalMacs: [] });
 	assert.deepEqual([d.ports, d.portsCustom, d.commonPorts, d.logLevel, d.ipv6], ['custom', '443,8000-9000', '80,443', 'debug', true]);
-	assert.deepEqual([d.autoUpdate, d.viaProxy, d.importSettings], [true, false, { allowInsecure: true, packetEncoding: 'xudp' }]);
+	assert.deepEqual([d.autoUpdate, d.autoUpdateTime, d.viaProxy, d.allowInsecure, d.importSettings], [true, '4', false, true, { allowInsecure: true, packetEncoding: 'xudp' }]);
 	assert.deepEqual(d.filter, { mode: 'blacklist', keywords: ['到期'], userAgent: '' });
 	assert.equal(shape({ control: { lan_proxy_mode: 'weird' } }, {}).access.mode, 'disabled');
 });
@@ -77,6 +79,20 @@ test('写入：分流与端口；离开自定义模式先定主节点', async ()
 	calls.length = 0;
 	await svc.leaveCustom({ enabled: false, custom: { defaultOutbound: 'nil', outbounds: [] }, mainNode: '', nodes: [] }, { mode: 'global', udpNode: 'same', dnsServer: '8.8.8.8' });
 	assert.deepEqual(calls[0], ['set', 'homeproxy', 'config', { main_node: 'nil' }]);
+});
+
+test('写入：主节点 URLTest 与订阅选项（更新时间、允许不安全）', async () => {
+	const { calls, uci } = recorder();
+	const svc = createHomeProxy({ call: async () => ({}) }, uci);
+	await svc.useUrltest({ nodes: ['n1', 'n2'], interval: '180', tolerance: '' }, [{ id: 'n1' }, { id: 'n2' }]);
+	await assert.rejects(svc.useUrltest({ nodes: ['n1'], interval: '', tolerance: '' }, [{ id: 'n1' }, { id: 'n2' }]), /at least 2/);
+	await svc.saveSubscriptionOptions({ autoUpdate: true, autoUpdateTime: '4', viaProxy: true, allowInsecure: true });
+	await assert.rejects(svc.saveSubscriptionOptions({ autoUpdate: true, autoUpdateTime: '25', viaProxy: false }), /Invalid update hour/);
+	assert.deepEqual(calls, [
+		['set', 'homeproxy', 'config', { main_node: 'urltest', main_urltest_nodes: ['n1', 'n2'], main_urltest_interval: '180' }],
+		['remove', 'homeproxy', 'config', ['main_urltest_tolerance']],
+		['set', 'homeproxy', 'subscription', { auto_update: '1', update_via_proxy: '1', auto_update_time: '4', allow_insecure: '1' }],
+	]);
 });
 
 test('删除节点：在用的（主节点、UDP 节点、出站引用）拒绝', async () => {

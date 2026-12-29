@@ -4,6 +4,7 @@
 	import { createHomeProxy } from './service.js';
 	import { CUSTOM } from './constants.js';
 	import { createResources } from './resources.svelte.js';
+	import { createSubscriptions } from './subscriptions.svelte.js';
 	import ProxyStatus from './ProxyStatus.svelte';
 	import NodesPanel from './NodesPanel.svelte';
 	import RoutingForm from './RoutingForm.svelte';
@@ -15,13 +16,16 @@
 	import CoreStatus from './CoreStatus.svelte';
 	import LogsPanel from './LogsPanel.svelte';
 
-	/* 页面只负责：加载数据、分区与地址同步、配置保存（write）与即时操作（run）、顶部提示。
-	   顶部状态卡（ProxyStatus）常驻；其余按任务分区，各自成组件并接收同一组 props：data、svc、locked（页面锁定）、
-	   saving（配置保存进行中）、write、run、notify、reload（后台任务结束后重读配置）、active（分区可见）。配置保存即生效（带失联回滚）。 */
+	/* 页面负责：加载数据、5 分区与地址同步（兼容旧 tab 书签）、配置保存（write）与即时操作（run）、
+	   跨分区共享的规则库与订阅更新任务。顶部状态条常驻，配置保存即生效（带失联回滚）。 */
 	const svc = createHomeProxy(client, uci);
 	const resources = createResources(svc);
-	const SECTIONS = ['nodes', 'routing', 'rules', 'devices', 'subscriptions', 'core', 'logs'];
-	const sectionOf = tab => SECTIONS.includes(tab) ? tab : 'nodes';
+	const SECTIONS = ['nodes', 'subscriptions', 'routing', 'devices', 'maintenance'];
+	const ALIASES = { rules: 'routing', core: 'maintenance', logs: 'maintenance' };
+	const sectionOf = tab => {
+		const mapped = ALIASES[tab] || tab;
+		return SECTIONS.includes(mapped) ? mapped : 'nodes';
+	};
 	const tabsId = $props.id();
 	let section = $state(sectionOf(route.params.tab));
 	/* 不带 tab 的地址（如从侧栏进入）回到节点分区 */
@@ -34,7 +38,17 @@
 	let saving = $state(false);
 	let running = $state(0);        // 进行中的即时操作数
 	let alive = true, version = 0;
-	onDestroy(() => { alive = false; version++; resources.destroy(); });
+
+	const notify = n => { notice = n; };
+	const subs = createSubscriptions(svc, {
+		getSubscriptions: () => data?.subscriptions || [],
+		run: (...args) => run(...args),
+		reload: () => load(),
+		notify,
+	});
+	$effect(() => { if (section === 'subscriptions' && subs.status === undefined) subs.load(); });
+
+	onDestroy(() => { alive = false; version++; resources.destroy(); subs.destroy(); });
 
 	async function load() {
 		const request = ++version;
@@ -45,24 +59,21 @@
 		} catch (e) { if (alive && request === version) error = errorText(e); }
 	}
 	$effect(() => { pending.version; load(); });
-	/* 代理开着时进页面就读规则库版本：当前模式缺少的要在顶部提醒 */
-	$effect(() => { if (data && (data.enabled || section === 'rules') && !resources.versions && !resources.error) resources.load(); });
+	/* 代理开着或进入分流页时读取规则库版本 */
+	$effect(() => { if (data && (data.enabled || section === 'routing') && !resources.versions && !resources.error) resources.load(); });
 
-	useEditor(() => ({ busy: saving || running > 0 }));
+	useEditor(() => ({ busy: saving || running > 0 || subs.updating }));
 	const locked = $derived(saving || running > 0 || activity.busy);
 	const isCustom = $derived(data?.mode === CUSTOM);
 	const tabs = $derived([
 		{ value: 'nodes', label: t('Nodes'), count: data?.nodes.length ?? 0 },
+		{ value: 'subscriptions', label: t('Subscriptions'), count: data?.subscriptions.length || undefined },
 		{ value: 'routing', label: t('Routing') },
-		{ value: 'rules', label: t('Rules') },
 		{ value: 'devices', label: t('Devices') },
-		{ value: 'subscriptions', label: t('Subscriptions') },
-		{ value: 'core', label: 'sing-box' },
-		{ value: 'logs', label: t('Logs') },
+		{ value: 'maintenance', label: t('Maintenance') },
 	]);
 	/* 抽屉为模态，页面顶部的错误被遮挡：抽屉里的写入失败经它说明 */
 	const drawerError = $derived(error || (notice?.tone === 'error' ? notice.text : ''));
-	const notify = n => { notice = n; };
 
 	/** 配置保存：失败保留输入；成功后重载（草稿与新基线一致即视为已保存），可附成功提示。@returns {Promise<boolean>} */
 	async function write(action, success) {
@@ -95,12 +106,12 @@
 	/* 订阅分区的「查看节点」：切到节点分区并按来源筛选 */
 	let nodeSource = $state('all');
 	function showSource(source) { nodeSource = source; changeSection('nodes'); }
-	/* 诊断里的「查看日志」 */
+	/* 诊断里的「查看日志」：切到维护页对应日志源 */
 	let logName = $state('homeproxy');
 	async function showLog(name) {
 		if (name === 'syslog') { await navigate('/logs'); return; }
 		logName = name;
-		await changeSection('logs');
+		await changeSection('maintenance');
 	}
 	const panel = $derived(Object.fromEntries(SECTIONS.map((s, i) => [s, { id: `${tabsId}-panel-${i}`, 'aria-labelledby': `${tabsId}-tab-${i}`, role: 'tabpanel', tabindex: '0', hidden: section !== s }])));
 	const shared = $derived({ data, svc, locked, saving, write, run, notify, reload: load });
@@ -119,7 +130,11 @@
 		<div class="workspace-tabs"><Tabs id={tabsId} label={t('HomeProxy')} items={tabs} bind:value={section} variant="underline" onchange={changeSection} /></div>
 
 		<div {...panel.nodes}>
-			<NodesPanel {...shared} {drawerError} bind:source={nodeSource} />
+			<NodesPanel {...shared} {drawerError} bind:source={nodeSource} subUpdating={subs.updating} onupdatesub={() => { if (!locked) subs.update(); }} />
+		</div>
+
+		<div {...panel.subscriptions}>
+			<SubscriptionsPanel {...shared} status={subs.status} updating={subs.updating} onupdate={() => { if (!locked) subs.update(); }} onshow={showSource} />
 		</div>
 
 		<div {...panel.routing}>
@@ -130,27 +145,19 @@
 				{:else}
 					<DomainLists {...shared} active={section === 'routing'} />
 				{/if}
+				<RuleData {resources} {locked} />
 			</div>
-		</div>
-
-		<div {...panel.rules}>
-			<RuleData {resources} {locked} />
 		</div>
 
 		<div {...panel.devices}>
 			<DeviceAccess {...shared} active={section === 'devices'} />
 		</div>
 
-		<div {...panel.subscriptions}>
-			<SubscriptionsPanel {...shared} active={section === 'subscriptions'} onshow={showSource} />
-		</div>
-
-		<div {...panel.core}>
-			<CoreStatus {...shared} active={section === 'core'} />
-		</div>
-
-		<div {...panel.logs}>
-			<LogsPanel {...shared} active={section === 'logs'} bind:logName />
+		<div {...panel.maintenance}>
+			<div class="hp-stack">
+				<CoreStatus {...shared} active={section === 'maintenance'} />
+				<LogsPanel {...shared} active={section === 'maintenance'} bind:logName />
+			</div>
 		</div>
 	</div>
 {/if}

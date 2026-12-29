@@ -7,7 +7,7 @@
 	import { createDraft } from './draft.svelte.js';
 	import DeviceRules from './DeviceRules.svelte';
 
-	/* 设备分区：哪些设备走代理（按 MAC 的名单），下面是按设备规则（DeviceRules）。设备列表为在线客户端加已保存的 MAC。 */
+	/* 设备分区：哪些设备走代理（按 MAC 的名单，多列紧凑设备网格），下面是按设备规则（DeviceRules）。设备列表为在线客户端加已保存的 MAC。 */
 	let { data, svc, locked = false, saving = false, write, active = false } = $props();
 	const clientsSvc = createClients(client, uci);
 	let alive = true;
@@ -47,7 +47,7 @@
 </script>
 
 <div class="hp-stack">
-	<Card>
+	<Card title={t('Devices using the proxy')}>
 		<form class="hp-form" onsubmit={save} aria-label={t('Devices using the proxy')}>
 			<RadioGroup name="hp-access" label={t('Which devices use the proxy')} value={form.mode} disabled={locked} onchange={changeMode} options={ACCESS.map(m => ({ value: m, label: accessLabel(m) }))} />
 			<p class="hp-note">{accessHint(form.mode)}</p>
@@ -58,11 +58,13 @@
 					{:else if clients === null}<Feedback tone="loading" message={t('Loading…')} compact />
 					{:else if !rows.length}<Feedback tone="empty" message={t('No devices found')} compact />
 					{:else}
-						{#each rows as d (d.mac)}
-							<Checkbox checked={form.macs.includes(d.mac)} disabled={locked} onchange={e => toggleDevice(d.mac, e.currentTarget.checked)}>
-								<span class="hp-device"><strong>{d.name || d.ip || d.mac}</strong><span class="hp-muted hp-mono">{deviceMeta(d)}</span></span>
-							</Checkbox>
-						{/each}
+						<div class="device-grid">
+							{#each rows as d (d.mac)}
+								<Checkbox checked={form.macs.includes(d.mac)} disabled={locked} onchange={e => toggleDevice(d.mac, e.currentTarget.checked)}>
+									<span class="hp-device"><strong>{d.name || d.ip || d.mac}</strong><span class="hp-muted hp-mono">{deviceMeta(d)}</span></span>
+								</Checkbox>
+							{/each}
+						</div>
 					{/if}
 				</fieldset>
 				<Field id="hp-mac" label={t('Add a device by MAC address')} error={macError}>
@@ -78,3 +80,23 @@
 	</Card>
 	<DeviceRules {data} {svc} {locked} {saving} {write} devices={rows} loading={clients === null && !clientsError} />
 </div>
+
+<style>
+	.device-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 17.5rem), 1fr)); gap: var(--sp-2); }
+	.device-grid :global(label.checkbox) {
+		align-items: flex-start;
+		padding: var(--sp-2) var(--sp-3);
+		background: var(--surface-muted);
+		border: 1px solid var(--border-subtle);
+		border-radius: var(--radius-lg);
+		cursor: pointer;
+		transition: border-color var(--motion-fast), background-color var(--motion-fast);
+	}
+	.device-grid :global(label.checkbox:hover) { border-color: var(--border-strong); }
+	.device-grid :global(label.checkbox:has(input:checked)) {
+		background: color-mix(in srgb, var(--tint-info) 55%, var(--surface-color));
+		border-color: var(--border-info);
+	}
+	.device-grid :global(label.checkbox input) { margin-top: .1875rem; flex-shrink: 0; }
+	.device-grid :global(label.checkbox > span) { min-width: 0; }
+</style>

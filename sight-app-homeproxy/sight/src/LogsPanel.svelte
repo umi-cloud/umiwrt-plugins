@@ -4,8 +4,8 @@
 	import { LOGS, LOG_LEVELS } from './constants.js';
 	import { logLabel, logLevelLabel } from './labels.js';
 
-	/* 日志分区：服务日志与 sing-box 日志、跟随（每 5 秒刷新）、sing-box 日志级别、清空。
-	   logName 可由页面指定（诊断里的「查看日志」）。 */
+	/* 维护分区下半区：服务日志与 sing-box 日志、跟随（每 5 秒刷新）、sing-box 日志级别、清空。
+	   采用与宿主系统日志一致的 flush 卡片 + 顶部工具条布局；logName 可由页面指定（诊断里的「查看日志」）。 */
 	let { data, svc, locked = false, write, run, active = false, logName = $bindable('homeproxy') } = $props();
 	const tabsId = $props.id();
 	const POLL_MS = 5000;
@@ -45,7 +45,7 @@
 	{t('The log contents are deleted and cannot be restored.')}
 </Dialog>
 
-<Card>
+<Card icon="logs" flush>
 	<div class="log-tools">
 		<Tabs id={tabsId} label={t('Logs')} size="compact" items={LOGS.map(l => ({ value: l, label: logLabel(l) }))} bind:value={logName} />
 		<span class="log-actions hp-actions">
@@ -64,17 +64,22 @@
 	{#each LOGS as l, index (l)}
 		<div id={`${tabsId}-panel-${index}`} role="tabpanel" aria-labelledby={`${tabsId}-tab-${index}`} hidden={logName !== l}>
 			{#if logName === l}
-				{#if error}<Feedback tone="error" message={t('Log could not be read: %s', error)} onretry={() => load()} compact />
-				{:else if text === undefined}<Feedback tone="loading" message={t('Loading…')} compact />
-				{:else if text === null}<Feedback tone="empty" message={t('No log yet. It appears after the service has run.')} compact />
-				{:else if !text.trim()}<Feedback tone="empty" message={t('Log is empty')} compact />
-				{:else}<LogView {text} label={t('Log contents')} tail />{/if}
+				{#if error}<Feedback tone="error" message={t('Log could not be read: %s', error)} onretry={() => load()} inset />
+				{:else if text === undefined}<Feedback tone="loading" message={t('Loading…')} inset />
+				{:else if text === null}<Feedback tone="empty" message={t('No log yet. It appears after the service has run.')} inset />
+				{:else if !text.trim()}<Feedback tone="empty" message={t('Log is empty')} inset />
+				{:else}<div class="log-pane"><LogView {text} label={t('Log contents')} tail /></div>{/if}
 			{/if}
 		</div>
 	{/each}
 </Card>
 
 <style>
-	.log-tools { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); flex-wrap: wrap; margin-bottom: var(--sp-3); }
-	.follow { display: inline-flex; align-items: center; gap: var(--sp-1); margin-right: var(--sp-2); font-size: var(--fs-sm); }
+	.log-tools {
+		display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); flex-wrap: wrap;
+		padding: var(--sp-3) var(--sp-5); border-bottom: 1px solid var(--border-subtle);
+	}
+	.log-actions { flex-wrap: wrap; }
+	.follow { display: inline-flex; align-items: center; gap: var(--sp-1); margin-right: var(--sp-2); font-size: var(--fs-sm); color: var(--default); }
+	.log-pane :global(pre.log) { border: 0; border-radius: 0; padding: var(--sp-4) var(--sp-5); }
 </style>

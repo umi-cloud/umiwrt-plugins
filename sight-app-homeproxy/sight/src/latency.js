@@ -11,6 +11,9 @@ export const PING_CONCURRENCY = 4;
 const LATENCY_FAST = 150, LATENCY_FAIR = 350;
 const FAILED = ['timeout', 'refused', 'unresolved', 'error'];
 
+/** 纯函数：延迟结果是否表示连接失败 */
+export const isLatencyFailed = l => FAILED.includes(l);
+
 /** 纯函数：延迟结果 → 'fast' | 'fair' | 'slow' | 'failed'；未测、测试中、不支持为空串 */
 export function latencyTone(l) {
 	if (typeof l === 'number') return l <= LATENCY_FAST ? 'fast' : l <= LATENCY_FAIR ? 'fair' : 'slow';
@@ -21,6 +24,21 @@ export function latencyTone(l) {
 export function sortByLatency(nodes, latency) {
 	const key = n => { const l = latency[n.id]; return typeof l === 'number' ? [0, l] : [FAILED.includes(l) ? 1 : 2, 0]; };
 	return [...nodes].sort((a, b) => { const x = key(a), y = key(b); return x[0] - y[0] || x[1] - y[1]; });
+}
+
+/** 纯函数：已测节点中延迟最低的节点；没有测通节点时返回 null */
+export function fastestNode(nodes, latency) {
+	let best = null, bestMs = Infinity;
+	for (const n of nodes) {
+		const l = latency[n.id];
+		if (typeof l === 'number' && l < bestMs) { best = n; bestMs = l; }
+	}
+	return best;
+}
+
+/** 纯函数：已测节点中连接失败的节点 ID 列表 */
+export function failedNodeIds(nodes, latency) {
+	return nodes.filter(n => FAILED.includes(latency[n.id])).map(n => n.id);
 }
 
 /** 纯函数：ping 输出 → 平均延迟（毫秒，取整）；全部丢包或格式不符返回 null */

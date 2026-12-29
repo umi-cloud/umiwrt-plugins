@@ -1,9 +1,9 @@
 <script>
 	import { untrack } from 'svelte';
-	import { t, useEditor, Input, Select, Checkbox, Field, FormSection, FormActions, ErrorSummary, Disclosure, DynamicList, Feedback } from '@sight/sdk';
+	import { t, Input, Select, Checkbox, Field, FormSection, FormActions, ErrorSummary, Disclosure, DynamicList, Feedback } from '@sight/sdk';
 	import { ruleForm, dnsRuleForm, planRule, planDnsRule, validateRule, validateDnsRule, conditions, BLOCK_TARGET, KEEP_TARGET, DIRECT, BUILTIN_DNS, NETWORKS } from './routing.js';
-import { dnsName, listText } from './labels.js';
-import { showErrors } from './draft.svelte.js';
+	import { dnsName, listText } from './labels.js';
+	import { createForm, showErrors } from './draft.svelte.js';
 
 	/* 分流规则 / DNS 规则表单（放在自定义分流的抽屉里）。raw 为原有节，新建为空；dns 为 true 时编辑 DNS 规则。
 	   常用条件在前，精确域名、网络类型、反选等进「高级」；表单不管理的条件原样保留并提示。 */
@@ -16,10 +16,8 @@ import { showErrors } from './draft.svelte.js';
 		f.target = dns ? custom.dnsServers.find(d => d.enabled)?.id || 'default-dns' : custom.outbounds.find(o => o.enabled)?.id || DIRECT;
 		return f;
 	};
-	const form = $state(untrack(initial));
-	const baseline = JSON.stringify(form);
-	const dirty = $derived(JSON.stringify(form) !== baseline);
-	useEditor(() => ({ dirty }));
+	const draft = createForm(initial);
+	const form = draft.value;
 	let errors = $state([]), summary = $state(), advancedOpen = $state(false);
 	const fid = k => `${prefix}-${k}`;
 	/* 当前去向是否在选项里；不在时（引用的对象已删）仍列出，避免下拉框把它悄悄换掉 */
@@ -106,7 +104,7 @@ import { showErrors } from './draft.svelte.js';
 	</Disclosure>
 	<Checkbox bind:checked={form.enabled} disabled={locked}>{t('Turned on')}</Checkbox>
 
-	<FormActions busy={saving} disabled={locked || (!dirty && !!raw)} {oncancel} saveLabel={raw ? t('Save') : t('Add rule')}
+	<FormActions busy={saving} disabled={locked || (!draft.dirty && !!raw)} {oncancel} saveLabel={raw ? t('Save') : t('Add rule')}
 		description={t('Rules are checked from top to bottom; the first match wins.')} />
 </form>
 

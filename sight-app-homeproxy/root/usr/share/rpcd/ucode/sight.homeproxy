@@ -23,7 +23,7 @@ const RUN_DIR = '/var/run/homeproxy';
 /* 规则库类型，与 scripts/update_resources.sh 一致 */
 const RESOURCE_TYPES = ['china_ip4', 'china_ip6', 'china_list', 'gfw_list'];
 const ACL_LISTS = ['direct_list', 'proxy_list'];
-const LOG_TYPES = ['homeproxy', 'sing-box-c', 'sing-box-s'];
+const LOG_TYPES = ['homeproxy', 'sing-box-c'];
 
 /* 节点延迟：只走 UDP 的协议连 TCP 端口没有意义，交给页面另行处理 */
 const UDP_TYPES = ['hysteria', 'hysteria2', 'tuic', 'wireguard'];

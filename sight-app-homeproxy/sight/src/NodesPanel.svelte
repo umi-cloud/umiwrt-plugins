@@ -1,22 +1,37 @@
 <script>
 	import { onDestroy } from 'svelte';
-	import { t, requestLeave, Card, Button, Badge, Select, Input, Table, Toolbar, Drawer, Dialog } from '@sight/sdk';
+	import { t, requestLeave, Card, Button, Badge, Select, Input, Table, Toolbar, ToggleGroup, Feedback, Drawer, Dialog } from '@sight/sdk';
+	import { URLTEST } from './constants.js';
 	import { nodeGroups, sourceOf, nodeInUse, MANUAL, ORPHAN } from './subscription.js';
-	import { LATENCY_BATCH, PING_CONCURRENCY, latencyTone, sortByLatency } from './latency.js';
+	import { LATENCY_BATCH, PING_CONCURRENCY, latencyTone, sortByLatency, fastestNode, failedNodeIds } from './latency.js';
 	import { latencyText, nodesText } from './labels.js';
 	import NodeForm from './NodeForm.svelte';
 	import ImportLinks from './ImportLinks.svelte';
+	import UrltestForm from './UrltestForm.svelte';
 
-	/* 节点分区：表格（按名称/地址/协议检索、按来源筛选、测过延迟后可按延迟排序）、选用、手工添加/编辑（抽屉）、
-	   导入分享链接（抽屉）、删除。source 由页面绑定：订阅分区的「查看节点」切到这里并按订阅筛选。 */
-	let { data, svc, locked = false, saving = false, write, drawerError = '', source = $bindable('all') } = $props();
+	/* 节点分区：默认 3 列紧凑节点卡片网格，支持切换表格视图；按名称/地址/协议检索、按来源筛选、
+	   测过延迟后自动按延迟排序并提供一键选用最快与清理失效节点；支持一键更新订阅、主节点自动选最快（URLTest）、
+	   选用主节点、克隆节点、导入分享链接与抽屉编辑。 */
+	let { data, svc, locked = false, saving = false, write, drawerError = '', source = $bindable('all'), subUpdating = false, onupdatesub } = $props();
 	let alive = true;
 	onDestroy(() => { alive = false; });
 
+	const VIEW_KEY = 'sight-hp-nodes-view';
+	let view = $state((() => {
+		try { return localStorage.getItem(VIEW_KEY) === 'list' ? 'list' : 'cards'; }
+		catch { return 'cards'; }
+	})());
+	$effect(() => { try { localStorage.setItem(VIEW_KEY, view); } catch {} });
+
 	const isCustom = $derived(data.mode === 'custom');
+	const isUrltest = $derived(!isCustom && data.mainNode === URLTEST && data.enabled);
 	/* 节点在当前配置里的角色（显示用）；在用的节点不能删 */
-	const useLabel = n => isCustom ? (data.custom.outbounds.some(o => o.enabled && (o.node === n.id || o.urltest.includes(n.id))) ? t('Used by routing') : '')
-		: n.id === data.mainNode && data.enabled ? t('Main node') : n.id === data.udpNode ? t('UDP node') : '';
+	const useLabel = n => isCustom
+		? (data.custom.outbounds.some(o => o.enabled && (o.node === n.id || o.urltest.includes(n.id))) ? t('Used by routing') : '')
+		: isUrltest && data.urltestNodes.includes(n.id) ? t('Auto-select')
+		: n.id === data.mainNode && data.enabled ? t('Main node')
+		: n.id === data.udpNode ? t('UDP node') : '';
+	const isDirectMain = n => !isCustom && n.id === data.mainNode && data.enabled;
 
 	/* --- 列表 --- */
 	let query = $state(''), sort = $state('default');
@@ -28,17 +43,25 @@
 		const q = query.trim().toLowerCase();
 		const list = data.nodes.filter(n => (source === 'all' || sourceOf(n, hashes) === source) && (!q || `${n.label} ${n.type} ${n.address}`.toLowerCase().includes(q)));
 		const byUse = [...list].sort((a, b) => !!useLabel(b) - !!useLabel(a));
-		/* 测试进行中保持原顺序，避免行跳动 */
+		/* 测试进行中保持原顺序，避免卡片或行跳动 */
 		return sort === 'latency' && !testing ? sortByLatency(byUse, latency) : byUse;
 	});
 	const sourceName = n => { const src = sourceOf(n, hashes); return src === MANUAL ? t('Added manually') : src === ORPHAN ? t('Removed subscription') : groups.groups.find(g => g.hash === src)?.title; };
-	const cells = n => [{ text: n.label }, { text: n.type.toUpperCase(), nowrap: true }, { text: n.address ? `${n.address}:${n.port}` : '-', mono: true }, { text: '' }, { text: sourceName(n) }];
+	const addrText = n => n.address ? `${n.address}:${n.port}` : '-';
+	const cells = n => [{ text: n.label }, { text: n.type.toUpperCase(), nowrap: true }, { text: addrText(n), mono: true }, { text: '' }, { text: sourceName(n) }];
 	const rowAttrs = n => ({ 'data-node': n.id, 'data-clickable': '', onclick: e => { if (!e.target.closest('button, a, input')) openNode(n); } });
 
 	/* --- 延迟：按批测 TCP 握手；只走 UDP 的节点改为 ping。结果只保留在本页 --- */
 	let latency = $state({});       // 节点 id → undefined | 'testing' | 毫秒 | 'timeout' | 'refused' | 'unresolved' | 'unsupported' | 'error'
 	let testing = $state(false);
 	const tested = $derived(Object.keys(latency).length > 0);
+	const fastest = $derived(testing ? null : fastestNode(rows, latency));
+	const reachableCount = $derived(rows.filter(n => typeof latency[n.id] === 'number').length);
+	const failedIds = $derived(testing ? [] : failedNodeIds(rows, latency));
+	const failedRemovable = $derived(failedIds.filter(id => !nodeInUse(data, id)));
+	const failedKept = $derived(failedIds.length - failedRemovable.length);
+	const showResultBar = $derived(tested && !testing && (!!fastest || failedIds.length > 0));
+
 	async function testLatency() {
 		if (testing) return;
 		testing = true;
@@ -65,17 +88,33 @@
 		if (alive) { testing = false; sort = 'latency'; }
 	}
 
-	/* --- 添加 / 编辑（抽屉表单自己登记未保存改动，关闭前经 requestLeave 确认） --- */
-	let editing = $state(null);     // { id, raw, subscribed, label }
+	/* --- 添加 / 编辑 / 克隆 --- */
+	let editing = $state(null);     // { id, raw, subscribed, label, cloning }
 	async function openNode(n = null) {
 		if (locked || !await requestLeave()) return;
-		editing = n ? { id: n.id, raw: n.raw, subscribed: !!n.grouphash, label: n.label } : { id: '', raw: null, subscribed: false, label: '' };
+		editing = n ? { id: n.id, raw: n.raw, subscribed: !!n.grouphash, label: n.label, cloning: false } : { id: '', raw: null, subscribed: false, label: '', cloning: false };
+	}
+	async function cloneNode(n) {
+		if (locked || !await requestLeave()) return;
+		const raw = { ...n.raw, label: t('%s (copy)', n.label) };
+		delete raw['.name'];
+		delete raw.grouphash;
+		editing = { id: '', raw, subscribed: false, label: n.label, cloning: true };
 	}
 	async function closeNode() { if (!await requestLeave()) return; editing = null; }
 	async function saveNode(plan) {
 		const id = editing.id;
 		const ok = await write(() => svc.saveNode(id, plan, data), id ? t('Node %s saved.', plan.values.label) : t('Node %s added.', plan.values.label));
 		if (ok && alive) editing = null;
+	}
+
+	/* --- 自动选最快（URLTest） --- */
+	let urltesting = $state(false);
+	async function openUrltest() { if (locked || !await requestLeave()) return; urltesting = true; }
+	async function closeUrltest() { if (!await requestLeave()) return; urltesting = false; }
+	async function saveUrltest(form) {
+		const ok = await write(() => svc.useUrltest(form, data.nodes), t('Auto-select enabled for %s.', nodesText(form.nodes.length)));
+		if (ok && alive) urltesting = false;
 	}
 
 	/* --- 导入 --- */
@@ -87,13 +126,30 @@
 		if (ok && alive) importing = false;
 	}
 
-	/* --- 删除 --- */
+	/* --- 删除单个 / 批量清理失效 --- */
 	let removing = $state(null);
 	async function removeNode() {
 		const n = removing;
 		if (!n) return;
 		await write(() => svc.removeNodes([n.id], data));
-		if (alive) removing = null;
+		if (alive) {
+			const next = { ...latency };
+			delete next[n.id];
+			latency = next;
+			removing = null;
+		}
+	}
+	let cleaningFailed = $state(false);
+	async function cleanFailed() {
+		if (!failedRemovable.length) { cleaningFailed = false; return; }
+		const ids = [...failedRemovable];
+		const ok = await write(() => svc.removeNodes(ids, data), t('Deleted %s.', nodesText(ids.length)));
+		if (ok && alive) {
+			const next = { ...latency };
+			for (const id of ids) delete next[id];
+			latency = next;
+			cleaningFailed = false;
+		}
 	}
 </script>
 
@@ -108,9 +164,10 @@
 {/snippet}
 
 {#snippet actions(n)}
-	{#if !useLabel(n) && !isCustom}<Button size="compact" disabled={locked} onclick={() => write(() => svc.useNode(n.id))}>{t('Use')}</Button>{/if}
+	{#if !isDirectMain(n) && !isCustom}<Button size="compact" disabled={locked} onclick={() => write(() => svc.useNode(n.id))}>{t('Use')}</Button>{/if}
+	<Button size="compact" disabled={locked} onclick={() => cloneNode(n)} aria-label={t('Copy node %s', n.label)}>{t('Copy')}</Button>
 	<Button size="compact" disabled={locked} onclick={() => openNode(n)} aria-label={t('Edit node %s', n.label)}>{t('Edit')}</Button>
-	{#if useLabel(n)}<span class="hp-muted">{t('In use')}</span>
+	{#if isDirectMain(n)}<span class="hp-muted">{t('In use')}</span>
 	{:else if !nodeInUse(data, n.id)}<Button size="compact" disabled={locked} onclick={() => removing = n} aria-label={t('Delete node %s', n.label)}>{t('Delete')}</Button>{/if}
 {/snippet}
 
@@ -119,36 +176,127 @@
 	{removing?.grouphash ? t('This node came from a subscription and may come back at the next subscription update.') : t('The node will be removed.')}
 </Dialog>
 
-<p class="hp-note note">{isCustom ? t('Custom routing is in use: rules send traffic to outbounds, which use these nodes.') : t('Choose the node the proxy uses. Add nodes by hand, import share links, or add a subscription.')}</p>
+<Dialog open={cleaningFailed} tone="danger" busy={saving} title={t('Clean failed nodes?')} confirmLabel={t('Delete %s', nodesText(failedRemovable.length))} cancelLabel={t('Cancel')}
+	onconfirm={cleanFailed} onclose={() => { if (!saving) cleaningFailed = false; }}>
+	<p>{t('Deletes %s that failed the latency test. Nodes from subscriptions may come back at the next subscription update.', nodesText(failedRemovable.length))}</p>
+	{#if failedKept}<p>{failedKept === 1 ? t('1 node is in use (main node, UDP node or a custom routing outbound) and will be kept.') : t('%d nodes are in use (main node, UDP node or a custom routing outbound) and will be kept.', failedKept)}</p>{/if}
+</Dialog>
+
 <Card icon="proxy" flush>
-	<Toolbar label={t('Node tools')} count={t('%d of %d nodes', rows.length, data.nodes.length)}>
-		{#snippet search()}<Input type="search" size="compact" bind:value={query} placeholder={t('Name, address or protocol')} aria-label={t('Search nodes')} />{/snippet}
-		{#if groups.groups.length || groups.orphan}
-			<Select size="compact" bind:value={source} aria-label={t('Source')} data-hp-source>
-				<option value="all">{t('All sources')}</option>
-				<option value={MANUAL}>{t('Added manually')} ({groups.manual})</option>
-				{#each groups.groups as g (g.hash)}<option value={g.hash}>{g.title} ({g.count})</option>{/each}
-				{#if groups.orphan}<option value={ORPHAN}>{t('Removed subscription')} ({groups.orphan})</option>{/if}
-			</Select>
-		{/if}
-		{#if tested}
-			<Select size="compact" bind:value={sort} disabled={testing} aria-label={t('Sort nodes')} data-hp-sort>
-				<option value="default">{t('In use first')}</option>
-				<option value="latency">{t('Fastest first')}</option>
-			</Select>
-		{/if}
-		{#snippet actions()}
-			<Button size="compact" onclick={testLatency} disabled={testing || !rows.length} title={t('Connects from the router to each node’s server port and measures the TCP handshake. It shows whether the server is online and how far it is, not how fast the proxy is. UDP-only nodes (Hysteria2, TUIC) are pinged instead.')}>{testing ? t('Testing…') : t('Test latency')}</Button>
-			<Button size="compact" onclick={openImport} disabled={locked}>{t('Import links')}</Button>
-			<Button variant="primary" size="compact" onclick={() => openNode()} disabled={locked}>{t('Add node')}</Button>
-		{/snippet}
-	</Toolbar>
-	<Table headers={[t('Node'), t('Protocol'), t('Address'), t('Latency'), t('Source')]} rate={[3]} {rows} {cells} rowKey={n => n.id}
-		{rowAttrs} cellContent={cell} {actions} actionsLabel={t('Actions')}
-		empty={data.nodes.length ? t('No matching nodes') : t('No nodes yet. Add a node, import share links or add a subscription.')} />
+	<div class="nodes-toolbar">
+		<Toolbar label={t('Node tools')} count={t('%d of %d nodes', rows.length, data.nodes.length)}>
+			{#snippet search()}<Input type="search" size="compact" bind:value={query} placeholder={t('Name, address or protocol')} aria-label={t('Search nodes')} />{/snippet}
+			{#if groups.groups.length || groups.orphan}
+				<Select size="compact" bind:value={source} aria-label={t('Source')} data-hp-source>
+					<option value="all">{t('All sources')}</option>
+					<option value={MANUAL}>{t('Added manually')} ({groups.manual})</option>
+					{#each groups.groups as g (g.hash)}<option value={g.hash}>{g.title} ({g.count})</option>{/each}
+					{#if groups.orphan}<option value={ORPHAN}>{t('Removed subscription')} ({groups.orphan})</option>{/if}
+				</Select>
+			{/if}
+			{#if tested}
+				<Select size="compact" bind:value={sort} disabled={testing} aria-label={t('Sort nodes')} data-hp-sort>
+					<option value="default">{t('In use first')}</option>
+					<option value="latency">{t('Fastest first')}</option>
+				</Select>
+			{/if}
+			{#snippet actions()}
+				<ToggleGroup label={t('View mode')} size="compact" bind:value={view} options={[{ value: 'cards', label: t('Cards') }, { value: 'list', label: t('List') }]} />
+				{#if data.subscriptions.length && onupdatesub}
+					<Button size="compact" onclick={onupdatesub} disabled={locked || subUpdating}>{subUpdating ? t('Updating…') : t('Update subscriptions')}</Button>
+				{/if}
+				{#if !isCustom && data.nodes.length >= 2}
+					<Button size="compact" onclick={openUrltest} disabled={locked}>{t('Auto-select')}</Button>
+				{/if}
+				<Button size="compact" onclick={testLatency} disabled={testing || !rows.length} title={t('Connects from the router to each node’s server port and measures the TCP handshake. It shows whether the server is online and how far it is, not how fast the proxy is. UDP-only nodes (Hysteria2, TUIC) are pinged instead.')}>{testing ? t('Testing…') : t('Test latency')}</Button>
+				<Button size="compact" onclick={openImport} disabled={locked}>{t('Import links')}</Button>
+				<Button variant="primary" size="compact" onclick={() => openNode()} disabled={locked}>{t('Add node')}</Button>
+			{/snippet}
+		</Toolbar>
+	</div>
+	{#if isCustom}
+		<div class="sub-bar"><span class="hp-note">{t('Custom routing is in use: rules send traffic to outbounds, which use these nodes.')}</span></div>
+	{:else if isUrltest}
+		<div class="sub-bar" data-hp-urltest-bar>
+			<span class="sub-copy">
+				<Badge tone="success">{t('Auto-select')}</Badge>
+				<span class="hp-note">{t('Testing %s and switching automatically to the fastest one.', nodesText(data.urltestNodes.length))}</span>
+			</span>
+			<Button size="compact" disabled={locked} onclick={openUrltest}>{t('Edit auto-select')}</Button>
+		</div>
+	{/if}
+	{#if showResultBar}
+		<div class="sub-bar" data-hp-latency-bar>
+			<span class="sub-copy hp-note">
+				{#if fastest}
+					{t('Fastest: %s (%d ms)', fastest.label, latency[fastest.id])}
+					{#if failedIds.length} · {t('%d reachable, %d failed', reachableCount, failedIds.length)}{/if}
+				{:else}
+					{t('%d reachable, %d failed', reachableCount, failedIds.length)}
+				{/if}
+			</span>
+			<span class="hp-actions">
+				{#if !isCustom && fastest && fastest.id !== data.mainNode}
+					<Button size="compact" disabled={locked} onclick={() => write(() => svc.useNode(fastest.id), t('Switched to %s.', fastest.label))}>{t('Use fastest')}</Button>
+				{/if}
+				{#if failedRemovable.length}
+					<Button size="compact" disabled={locked} onclick={() => cleaningFailed = true}>{t('Clean failed (%d)', failedRemovable.length)}</Button>
+				{/if}
+			</span>
+		</div>
+	{/if}
+	{#if view === 'list'}
+		<Table headers={[t('Node'), t('Protocol'), t('Address'), t('Latency'), t('Source')]} rate={[3]} {rows} {cells} rowKey={n => n.id}
+			{rowAttrs} cellContent={cell} {actions} actionsLabel={t('Actions')}
+			empty={data.nodes.length ? t('No matching nodes') : t('No nodes yet. Add a node, import share links or add a subscription.')} />
+	{:else if !rows.length}
+		<Feedback tone="empty" message={data.nodes.length ? t('No matching nodes') : t('No nodes yet. Add a node, import share links or add a subscription.')} inset />
+	{:else}
+		<div class="grid-body">
+			<ul class="node-grid" data-hp-nodes="cards">
+				{#each rows as n (n.id)}
+					{@const use = useLabel(n)}
+					{@const l = latency[n.id]}
+					{@const addr = addrText(n)}
+					<li class="node-card" data-node={n.id} data-active={use ? 'yes' : undefined}>
+						<div class="node-main" role="presentation" onclick={e => { if (!e.target.closest('button, a, input')) openNode(n); }}>
+							<div class="node-head">
+								<div class="node-title">
+									<strong>{n.label}</strong>
+									{#if use}<Badge tone="success">{use}</Badge>{/if}
+								</div>
+								<span class="latency" data-latency={typeof l === 'number' ? 'ok' : l || 'none'} data-tone={latencyTone(l) || undefined}>{latencyText(l)}</span>
+							</div>
+							<div class="node-meta">
+								<span class="proto">{n.type.toUpperCase()}</span>
+								<span class="addr" title={addr}>{addr}</span>
+							</div>
+							<span class="src">{sourceName(n)}</span>
+						</div>
+						<div class="node-foot">
+							<div class="foot-left">
+								{#if !isDirectMain(n) && !isCustom}
+									<Button size="compact" disabled={locked} onclick={() => write(() => svc.useNode(n.id))}>{t('Use')}</Button>
+								{:else if isDirectMain(n)}
+									<span class="in-use">{t('In use')}</span>
+								{/if}
+							</div>
+							<div class="foot-ops">
+								<Button size="compact" variant="ghost" disabled={locked} onclick={() => cloneNode(n)} aria-label={t('Copy node %s', n.label)}>{t('Copy')}</Button>
+								<Button size="compact" variant="ghost" disabled={locked} onclick={() => openNode(n)} aria-label={t('Edit node %s', n.label)}>{t('Edit')}</Button>
+								{#if !use && !nodeInUse(data, n.id)}
+									<Button size="compact" variant="ghost" disabled={locked} onclick={() => removing = n} aria-label={t('Delete node %s', n.label)}>{t('Delete')}</Button>
+								{/if}
+							</div>
+						</div>
+					</li>
+				{/each}
+			</ul>
+		</div>
+	{/if}
 </Card>
 
-<Drawer error={drawerError} open={!!editing} title={editing?.id ? t('Edit node %s', editing.label) : t('Add node')} onclose={closeNode}>
+<Drawer error={drawerError} open={!!editing} title={editing?.id ? t('Edit node %s', editing.label) : editing?.cloning ? t('Copy node %s', editing.label) : t('Add node')} onclose={closeNode}>
 	{#if editing}<NodeForm target={editing} features={data.features} {locked} {saving} onsubmit={saveNode} oncancel={closeNode} />{/if}
 </Drawer>
 
@@ -156,9 +304,49 @@
 	{#if importing}<ImportLinks features={data.features} {locked} {saving} onsubmit={doImport} oncancel={closeImport} />{/if}
 </Drawer>
 
+<Drawer error={drawerError} open={urltesting} title={t('Auto-select fastest')} onclose={closeUrltest}>
+	{#if urltesting}<UrltestForm {data} {latency} {locked} {saving} onsubmit={saveUrltest} oncancel={closeUrltest} />{/if}
+</Drawer>
+
 <style>
-	.note { margin-bottom: var(--sp-3); }
-	.latency { font-variant-numeric: tabular-nums; white-space: nowrap; }
+	.nodes-toolbar :global(.fields) { flex: 1 1 16rem; }
+	.nodes-toolbar :global(.search) { flex: 1 1 10.5rem; max-width: 14.5rem; }
+	.sub-bar {
+		display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); flex-wrap: wrap;
+		padding: var(--sp-2) var(--sp-5); background: var(--surface-muted); border-bottom: 1px solid var(--border-subtle);
+	}
+	.sub-copy { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); min-width: 0; font-variant-numeric: tabular-nums; }
+	.grid-body { padding: var(--sp-4) var(--sp-5) var(--sp-5); }
+	.node-grid { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 19.5rem), 1fr)); gap: var(--sp-3); }
+	.node-card {
+		display: flex; flex-direction: column; min-width: 0;
+		background: var(--surface-muted); border: 1px solid var(--border-subtle); border-radius: var(--radius-lg);
+		transition: border-color var(--motion-fast), background-color var(--motion-fast);
+	}
+	.node-card:hover { border-color: var(--border-strong); }
+	.node-card[data-active="yes"] {
+		background: color-mix(in srgb, var(--tint-success) 38%, var(--surface-color));
+		border-color: var(--border-success);
+	}
+	.node-main { display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-4) var(--sp-4) var(--sp-3); cursor: pointer; min-width: 0; }
+	.node-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-2); min-width: 0; }
+	.node-title { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); min-width: 0; }
+	.node-title strong { font-size: var(--fs-base); font-weight: var(--fw-semibold); color: var(--heading-color); overflow-wrap: anywhere; }
+	.node-meta { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
+	.proto {
+		flex-shrink: 0; padding: .0625rem .375rem; border-radius: var(--radius-sm);
+		background: var(--surface-subtle); border: 1px solid var(--border-subtle);
+		font-family: var(--font-family-monospace); font-size: .6875rem; font-weight: var(--fw-semibold); color: var(--default);
+	}
+	.addr { font-family: var(--font-family-monospace); font-size: var(--fs-xs); color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+	.src { font-size: var(--fs-xs); color: var(--text-muted); }
+	.node-foot {
+		margin-top: auto; display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2);
+		padding: var(--sp-2) var(--sp-4); border-top: 1px solid var(--border-subtle);
+	}
+	.foot-left, .foot-ops { display: flex; align-items: center; gap: var(--sp-1); }
+	.in-use { font-size: var(--fs-xs); font-weight: var(--fw-medium); color: var(--status-success-text); }
+	.latency { font-size: var(--fs-xs); font-weight: var(--fw-semibold); font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--text-muted); }
 	.latency[data-tone="fast"] { color: var(--status-success-text); }
 	.latency[data-tone="fair"] { color: var(--status-warning-text); }
 	.latency[data-tone="slow"], .latency[data-tone="failed"] { color: var(--status-danger-text); }

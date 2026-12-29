@@ -24,8 +24,7 @@ const uciinfra = 'infra',
       ucidnsrule = 'dns_rule',
       ucirouting = 'routing',
       uciroutingnode = 'routing_node',
-      uciroutingrule = 'routing_rule',
-      uciserver = 'server';
+      uciroutingrule = 'routing_rule';
 
 /* chinadns-ng has been removed */
 if (uci.get(uciconfig, uciinfra, 'china_dns_port'))
@@ -77,9 +76,6 @@ if (!migration_crontab) {
 /* log_level was introduced */
 if (isEmpty(uci.get(uciconfig, ucimain, 'log_level')))
 	uci.set(uciconfig, ucimain, 'log_level', 'warn');
-
-if (isEmpty(uci.get(uciconfig, uciserver, 'log_level')))
-	uci.set(uciconfig, uciserver, 'log_level', 'warn');
 
 /* empty value defaults to all ports now */
 if (uci.get(uciconfig, ucimain, 'routing_port') === 'all')
@@ -247,26 +243,6 @@ uci.foreach(uciconfig, uciroutingrule, (cfg) => {
 		/* add missing 'action' field */
 		uci.set(uciconfig, cfg['.name'], 'action', 'route');
 	}
-});
-
-/* server options */
-/* auto_firewall was moved into server options */
-const auto_firewall = uci.get(uciconfig, uciserver, 'auto_firewall');
-if (!isEmpty(auto_firewall))
-	uci.delete(uciconfig, uciserver, 'auto_firewall');
-
-uci.foreach(uciconfig, uciserver, (cfg) => {
-	/* auto_firewall was moved into server options */
-	if (auto_firewall === '1')
-		uci.set(uciconfig, cfg['.name'], 'firewall' , '1');
-
-	/* sniff_override was deprecated in sb 1.11 */
-	if (!isEmpty(cfg.sniff_override))
-		uci.delete(uciconfig, cfg['.name'], 'sniff_override');
-
-	/* domain_strategy is now pointless without sniff override */
-	if (!isEmpty(cfg.domain_strategy))
-		uci.delete(uciconfig, cfg['.name'], 'domain_strategy');
 });
 
 if (!isEmpty(uci.changes(uciconfig)))

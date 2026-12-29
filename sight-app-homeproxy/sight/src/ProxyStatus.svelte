@@ -1,11 +1,11 @@
 <script>
 	import { onDestroy } from 'svelte';
-	import { t, Card, StatusHero, Switch, Button, Badge, Callout } from '@sight/sdk';
+	import { t, Card, IconTile, Switch, Button, Badge, Callout } from '@sight/sdk';
 	import { SITES, URLTEST } from './constants.js';
 	import { modeLabel, outboundName, siteLabel, resourceLabel, diagnosisText, listText, nodesText } from './labels.js';
 
-	/* 顶部状态卡：开关、当前节点、连通性检查；代理开着但 sing-box 没在运行时附上原因（诊断），当前模式缺少规则库时提醒下载。
-	   resources 为页面创建的规则库状态（resources.svelte.js）。 */
+	/* 顶部紧凑状态栏：开关、当前主节点与分流模式、sing-box 版本、连通性快捷检测；
+	   代理开着但 sing-box 没在运行时给出启动失败诊断，当前模式缺规则库时提醒下载。 */
 	let { data, svc, locked = false, write, resources, onshowlog } = $props();
 	let alive = true;
 	onDestroy(() => { alive = false; });
@@ -37,7 +37,7 @@
 		if (alive) checks = { ...checks, [site]: result };
 	}
 
-	/* 代理开着但 sing-box 没在运行：从服务日志与系统日志里找原因；找不到时只保留状态卡上的提示 */
+	/* 代理开着但 sing-box 没在运行：从服务日志与系统日志里找原因；找不到时只保留状态栏提示 */
 	let diagnosis = $state(null);
 	$effect(() => { if (data.enabled && data.running === false) loadDiagnosis(); else diagnosis = null; });
 	async function loadDiagnosis() {
@@ -51,24 +51,36 @@
 </script>
 
 <Card>
-	<StatusHero data-state={state} data-homeproxy icon="proxy" tone={{ on: 'success', warning: 'warning' }[state] || 'muted'} title={t('Proxy')}
-		status={statusText} hint={[modeLabel(data.mode), data.version ? `sing-box ${data.version}` : ''].filter(Boolean).join(' · ')}>
-		{#snippet actions()}<Switch checked={data.enabled} disabled={locked || (!isCustom && !data.enabled && !data.nodes.length)} aria-label={t('Proxy')} onchange={toggle} />{/snippet}
-		<div class="checks" role="group" aria-label={t('Connectivity')}>
-			<span class="hp-muted">{t('Connectivity')}</span>
-			{#each SITES as site}
-				<span class="check" data-check={site}>
-					<Button size="compact" onclick={() => check(site)} disabled={site in checks && checks[site] === undefined}>{siteLabel(site)}</Button>
-					{#if site in checks}
-						{#if checks[site] === undefined}<span class="hp-muted">{t('Checking…')}</span>
-						{:else if checks[site] === true}<Badge tone="success">{t('Reachable')}</Badge>
-						{:else if checks[site] === false}<Badge tone="danger">{t('Unreachable')}</Badge>
-						{:else}<Badge>{t('Check failed')}</Badge>{/if}
-					{/if}
-				</span>
-			{/each}
+	<div class="bar" data-state={state} data-homeproxy>
+		<div class="lead">
+			<IconTile name="proxy" size="lg" tone={{ on: 'success', warning: 'warning' }[state] || 'muted'} />
+			<div class="copy">
+				<div class="headline">
+					<strong>{t('Proxy')}</strong>
+					<Badge tone={{ on: 'success', warning: 'warning' }[state] || 'neutral'}>{modeLabel(data.mode)}</Badge>
+					{#if data.version}<span class="ver">sing-box {data.version}</span>{/if}
+				</div>
+				<p class="status">{statusText}</p>
+			</div>
 		</div>
-	</StatusHero>
+		<div class="controls">
+			<div class="checks" role="group" aria-label={t('Connectivity')}>
+				{#each SITES as site}
+					<span class="check" data-check={site}>
+						<Button size="compact" onclick={() => check(site)} disabled={site in checks && checks[site] === undefined}>{siteLabel(site)}</Button>
+						{#if site in checks}
+							{#if checks[site] === undefined}<span class="hp-muted">{t('Checking…')}</span>
+							{:else if checks[site] === true}<Badge tone="success">{t('Reachable')}</Badge>
+							{:else if checks[site] === false}<Badge tone="danger">{t('Unreachable')}</Badge>
+							{:else}<Badge>{t('Check failed')}</Badge>{/if}
+						{/if}
+					</span>
+				{/each}
+			</div>
+			<span class="sep" aria-hidden="true"></span>
+			<Switch checked={data.enabled} disabled={locked || (!isCustom && !data.enabled && !data.nodes.length)} aria-label={t('Proxy')} onchange={toggle} />
+		</div>
+	</div>
 </Card>
 {#if diagnosis}
 	<Callout tone="danger" data-hp-diagnosis={diagnosis.reason} message={diagnosisText(diagnosis)}>
@@ -82,6 +94,19 @@
 {/if}
 
 <style>
-	.checks { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-4); }
+	.bar { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-4); flex-wrap: wrap; }
+	.lead { display: flex; align-items: center; gap: var(--sp-3); min-width: 0; flex: 1 1 20rem; }
+	.copy { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+	.headline { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); }
+	.headline strong { font-size: var(--fs-md); font-weight: var(--fw-semibold); color: var(--heading-color); }
+	.ver { font-size: var(--fs-xs); color: var(--text-muted); font-family: var(--font-family-monospace); font-variant-numeric: tabular-nums; }
+	.status { margin: 0; font-size: var(--fs-sm); color: var(--default); overflow-wrap: anywhere; }
+	.controls { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; }
+	.checks { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
 	.check { display: inline-flex; align-items: center; gap: var(--sp-2); }
+	.sep { width: 1px; height: 1.5rem; background: var(--border-subtle); }
+	@container (max-width: 44rem) {
+		.controls { width: 100%; justify-content: space-between; padding-top: var(--sp-3); border-top: 1px solid var(--border-subtle); }
+		.sep { display: none; }
+	}
 </style>

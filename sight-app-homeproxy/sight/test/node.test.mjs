@@ -55,6 +55,19 @@ test('校验：地址、端口、必填密码、2022 密钥长度、Reality 与 
 	assert.deepEqual(msgs(validateNode(hy, features)), ['Enter a whole number', 'Enter ports or ranges such as 20000:30000']);
 });
 
+test('AnyTLS 强制 TLS、支持 uTLS 与空闲会话参数校验', () => {
+	const f = { ...nodeForm(), type: 'anytls', label: 'AnyTLS JP', address: 'any.example', port: '443', password: 'secret', tls_sni: 'sni.example', tls_utls: 'chrome',
+		anytls_idle_session_check_interval: '30', anytls_idle_session_timeout: '60', anytls_min_idle_session: '2' };
+	assert.deepEqual(validateNode(f, features), []);
+	assert.ok(applicable(f).has('tls_utls') && applicable(f).has('anytls_min_idle_session'));
+	const { values, remove } = planNode(f);
+	assert.deepEqual(values, { label: 'AnyTLS JP', address: 'any.example', port: '443', type: 'anytls', password: 'secret', tls: '1', tls_sni: 'sni.example', tls_utls: 'chrome',
+		anytls_idle_session_check_interval: '30', anytls_idle_session_timeout: '60', anytls_min_idle_session: '2' });
+	assert.deepEqual(remove, []);
+	const bad = { ...nodeForm(), type: 'anytls', address: 'any.example', port: '443', anytls_idle_session_timeout: 'bad' };
+	assert.deepEqual(msgs(validateNode(bad, features)), ['Enter the password', 'Enter a whole number']);
+});
+
 test('不支持的协议只写名称、地址与端口；未填名称时用 地址:端口', () => {
 	const raw = { '.name': 'w', type: 'wireguard', address: 'wg.example', port: '51820', wireguard_private_key: 'k' };
 	const f = { ...nodeForm(raw), address: 'wg2.example' };

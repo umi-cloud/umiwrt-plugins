@@ -1,9 +1,9 @@
 <script>
 	import { t, Card, Select, Input, Switch, SettingRow, SettingsGroup, RadioGroup, Disclosure, Feedback, FormActions, ErrorSummary } from '@sight/sdk';
-	import { MODES, CUSTOM, SAME, OFF, DNS_PRESETS, CHINA_DNS_PRESETS, PORT_CHOICES, TEMPLATE_BY_MODE } from './constants.js';
+	import { MODES, PROXY_MODES, DEFAULT_PROXY_MODE, CUSTOM, SAME, OFF, DNS_PRESETS, CHINA_DNS_PRESETS, PORT_CHOICES, TEMPLATE_BY_MODE } from './constants.js';
 	import { TEMPLATES } from './routing.js';
 	import { routingForm, routingValues, routingKey, validateRouting } from './traffic.js';
-	import { modeLabel, templateLabel, templateHint, dnsLabel, udpLabel, portsLabel, listText } from './labels.js';
+	import { modeLabel, proxyModeLabel, proxyModeHint, templateLabel, templateHint, dnsLabel, udpLabel, portsLabel, listText } from './labels.js';
 	import { createDraft, showErrors } from './draft.svelte.js';
 
 	/* 分流表单：分流模式（含切到自定义时的初始模板）、DNS，「高级」里是 UDP、走代理的端口与 IPv6。
@@ -18,18 +18,19 @@
 	$effect(() => { template = TEMPLATE_BY_MODE[data.mode] || 'blank'; });
 
 	let errors = $state([]), summary = $state();
-	const FIELD_IDS = { mode: 'hp-mode', udpNode: 'hp-udp', dnsCustom: 'hp-dns-custom', chinaCustom: 'hp-china-custom', portsCustom: 'hp-ports-custom' };
+	const FIELD_IDS = { mode: 'hp-mode', proxyMode: 'hp-proxy-mode', udpNode: 'hp-udp', dnsCustom: 'hp-dns-custom', chinaCustom: 'hp-china-custom', portsCustom: 'hp-ports-custom' };
 	const fid = k => FIELD_IDS[k] || k;
 	const err = id => errors.find(e => e.field === id)?.text || '';
 	/* 「高级」默认收起；用着非默认值或其中有校验错误时展开，不让生效中的设置藏起来 */
 	let advancedOpen = $state(false);
-	$effect(() => { if (data.udpNode !== SAME || data.ports !== 'common' || !data.ipv6) advancedOpen = true; });
+	$effect(() => { if (data.proxyMode !== DEFAULT_PROXY_MODE || data.udpNode !== SAME || data.ports !== 'common' || !data.ipv6) advancedOpen = true; });
+	const tunDisabled = m => (m === 'redirect_tun' || m === 'tun') && data.features?.hp_has_tun === false && form.proxyMode !== m;
 
 	async function submit(event) {
 		event.preventDefault();
 		if (locked) return;
 		const r = routingValues(form);
-		({ errors } = await showErrors(validateRouting(r, data.nodes), fid, { summary, openAdvanced: () => advancedOpen = true }));
+		({ errors } = await showErrors(validateRouting(r, data.nodes, data.features), fid, { summary, openAdvanced: () => advancedOpen = true }));
 		if (errors.length) return;
 		/* 切到自定义：没有自定义配置时按所选模板建立；切回预设模式：主节点按代理开关状态确定 */
 		if (r.mode === CUSTOM && !isCustom) { const tpl = template; await write(async () => { await svc.enterCustom(data, tpl, t); await svc.saveTraffic(r); }, t('Switched to custom routing.')); }
@@ -86,8 +87,13 @@
 				{/if}
 			</SettingsGroup>
 		{/if}
-		<Disclosure title={t('Advanced')} description={t('UDP traffic, ports and IPv6')} bind:open={advancedOpen}>
+		<Disclosure title={t('Advanced')} description={t('Proxy mode, UDP traffic, ports and IPv6')} bind:open={advancedOpen}>
 			<div class="hp-advanced" data-hp-advanced>
+				<SettingRow id="hp-proxy-mode" label={t('Proxy mode')} description={proxyModeHint(form.proxyMode)} error={err('hp-proxy-mode')}>
+					<Select id="hp-proxy-mode" aria-describedby="hp-proxy-mode-description" bind:value={form.proxyMode} disabled={locked} aria-label={t('Proxy mode')} aria-invalid={!!err('hp-proxy-mode')}>
+						{#each PROXY_MODES as m}<option value={m} disabled={tunDisabled(m)}>{proxyModeLabel(m)}</option>{/each}
+					</Select>
+				</SettingRow>
 				{#if form.mode !== CUSTOM}
 					<SettingRow id="hp-udp" label={t('UDP traffic')} description={t('Games and voice calls use UDP. Send it through the main node, a different node, or directly.')}>
 						<Select id="hp-udp" aria-describedby="hp-udp-description" bind:value={form.udpNode} disabled={locked} aria-label={t('UDP traffic')} aria-invalid={!!err('hp-udp')}>

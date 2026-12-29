@@ -1,10 +1,11 @@
 /*
  * 表单草稿的公共件。
  * createDraft：草稿与基线。页面数据重载时只更新基线，未保存的草稿保留，除非用户已确认放弃（editing.discarded 递增）。
+ * createForm：抽屉表单的一次性本地草稿，不随页面重载覆盖，并自动向 useEditor 登记脏状态。
  * showErrors：校验结果 → 表单错误项，出错字段在收起的「高级」里时先展开，再把焦点移到错误汇总。
  */
 import { tick, untrack } from 'svelte';
-import { t, editing } from '@sight/sdk';
+import { t, editing, useEditor } from '@sight/sdk';
 
 /**
  * @template T
@@ -35,6 +36,23 @@ export function createDraft(next, { key = v => JSON.stringify(v) } = {}) {
 			});
 		},
 		reset() { value = next(); baseline = key(value); },
+	};
+}
+
+/**
+ * 抽屉表单的本地草稿：打开时取一次初值，不随页面重载覆盖；自动登记未保存改动。
+ * @template T
+ * @param {() => T} init
+ * @returns {{ readonly value: T, readonly dirty: boolean }}
+ */
+export function createForm(init) {
+	const value = $state(untrack(init));
+	const baseline = JSON.stringify(value);
+	const dirty = $derived(JSON.stringify(value) !== baseline);
+	useEditor(() => ({ dirty }));
+	return {
+		get value() { return value; },
+		get dirty() { return dirty; },
 	};
 }
 

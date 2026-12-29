@@ -4,8 +4,9 @@
  * 防火墙在分流判断之后按它过滤，自定义分流模式下同样生效。
  * IPv6（ipv6_support，缺省按关闭处理）：关闭时防火墙只接管 IPv4，代理的 DNS 只返回 IPv4 地址，直接发出的 IPv6 连接不经代理。
  */
-import { OFF, SAME, URLTEST, CUSTOM, MODES, DNS_PRESETS, CHINA_DNS_PRESETS, PORT_CHOICES } from './constants.js';
+import { OFF, SAME, URLTEST, CUSTOM, MODES, PROXY_MODES, DEFAULT_PROXY_MODE, DNS_PRESETS, CHINA_DNS_PRESETS, PORT_CHOICES } from './constants.js';
 import { find, parseDnsAddress } from './routing.js';
+import { isUint } from './validators.js';
 
 const portItems = v => String(v || '').split(',').map(p => p.trim()).filter(Boolean);
 /** 纯函数：逗号分隔的端口或范围（如 443,8000-9000） */
@@ -27,14 +28,14 @@ const choice = (presets, v) => presets.includes(v) ? v : 'custom';
 /** 纯函数：页面数据 → 分流表单草稿 */
 export function routingForm(d) {
 	return {
-		mode: d.mode, udpNode: d.udpNode, ports: d.ports, portsCustom: d.portsCustom, ipv6: d.ipv6,
+		mode: d.mode, proxyMode: d.proxyMode || DEFAULT_PROXY_MODE, udpNode: d.udpNode, ports: d.ports, portsCustom: d.portsCustom, ipv6: d.ipv6,
 		dns: choice(DNS_PRESETS, d.dnsServer), dnsCustom: choice(DNS_PRESETS, d.dnsServer) === 'custom' ? d.dnsServer : '',
 		china: choice(CHINA_DNS_PRESETS, d.chinaDnsServer), chinaCustom: choice(CHINA_DNS_PRESETS, d.chinaDnsServer) === 'custom' ? d.chinaDnsServer : '',
 	};
 }
 /** 纯函数：表单草稿 → 保存用的值 */
 export function routingValues(f) {
-	return { mode: f.mode, udpNode: f.udpNode, ports: f.ports, portsCustom: f.portsCustom, ipv6: f.ipv6,
+	return { mode: f.mode, proxyMode: f.proxyMode, udpNode: f.udpNode, ports: f.ports, portsCustom: f.portsCustom, ipv6: f.ipv6,
 		dnsServer: f.dns === 'custom' ? f.dnsCustom : f.dns, chinaDnsServer: f.china === 'custom' ? f.chinaCustom : f.china };
 }
 /** 纯函数：比较草稿用的键；没选用的自定义输入不算改动（切回预设项后输入框里留下的内容） */
@@ -43,9 +44,12 @@ export function routingKey(f) {
 }
 
 /** @returns {{ msg: string, field: string }[]} */
-export function validateRouting(r, nodes) {
+export function validateRouting(r, nodes, features = null) {
 	const e = [];
 	if (!MODES.includes(r.mode) && r.mode !== CUSTOM) e.push({ msg: 'Unknown routing mode', field: 'mode' });
+	if (r.proxyMode !== undefined && !PROXY_MODES.includes(r.proxyMode)) e.push({ msg: 'Unknown proxy mode', field: 'proxyMode' });
+	else if (features && (r.proxyMode === 'redirect_tun' || r.proxyMode === 'tun') && features.hp_has_tun === false)
+		e.push({ msg: 'TUN mode cannot be used. Install kmod-tun.', field: 'proxyMode' });
 	if (r.ports === 'custom' && !isPortList(r.portsCustom)) e.push({ msg: 'Enter ports such as 443 or 8000-9000, separated by commas', field: 'portsCustom' });
 	/* 自定义模式的出站与 DNS 在自定义分流里管理 */
 	if (r.mode === CUSTOM) return e;
@@ -61,11 +65,15 @@ export function planPorts(choice, custom) {
 	if (choice === 'all') return { values: {}, remove: ['routing_port'] };
 	return { values: { routing_port: choice === 'common' ? 'common' : portItems(custom).join(',') }, remove: [] };
 }
-/** 纯函数：端口与 IPv6（两种分流方式通用）的写入计划 */
+/** 纯函数：代理模式、端口与 IPv6（两种分流方式通用）的写入计划 */
 export function planTraffic(r) {
 	if (!PORT_CHOICES.includes(r.ports)) throw new Error('Unknown port choice');
 	if (r.ports === 'custom' && !isPortList(r.portsCustom)) throw new Error('Invalid port list');
 	const plan = planPorts(r.ports, r.portsCustom);
+	if (r.proxyMode !== undefined) {
+		if (!PROXY_MODES.includes(r.proxyMode)) throw new Error('Unknown proxy mode');
+		plan.values.proxy_mode = r.proxyMode;
+	}
 	if (typeof r.ipv6 === 'boolean') plan.values.ipv6_support = r.ipv6 ? '1' : '0';
 	return plan;
 }
@@ -83,4 +91,26 @@ export function leaveCustomNode(data) {
 	const out = find(data.custom, 'outbound', data.custom.defaultOutbound);
 	const ids = data.nodes.map(n => n.id);
 	return [out?.node, data.mainNode, ids[0]].find(id => id && ids.includes(id)) || OFF;
+}
+
+/** 纯函数：校验主节点自动选最快（URLTest）表单 */
+export function validateMainUrltest(f, nodes) {
+	const e = [], ids = new Set(nodes.map(n => n.id));
+	const chosen = (f.nodes || []).filter(Boolean);
+	if (chosen.length < 2) e.push({ msg: 'Choose at least 2 nodes', field: 'nodes' });
+	else if (!chosen.every(id => ids.has(id))) e.push({ msg: 'A selected node no longer exists', field: 'nodes' });
+	for (const k of ['interval', 'tolerance']) {
+		const v = String(f[k] ?? '').trim();
+		if (v && (!isUint(v) || Number(v) < 1)) e.push({ msg: 'Enter a whole number', field: k });
+	}
+	return e;
+}
+
+/** 纯函数：主节点自动选最快（URLTest）的 UCI 写入计划 */
+export function planMainUrltest(f) {
+	const values = { main_node: URLTEST, main_urltest_nodes: [...new Set(f.nodes)] }, remove = [];
+	const interval = String(f.interval ?? '').trim(), tolerance = String(f.tolerance ?? '').trim();
+	if (interval) values.main_urltest_interval = interval; else remove.push('main_urltest_interval');
+	if (tolerance) values.main_urltest_tolerance = tolerance; else remove.push('main_urltest_tolerance');
+	return { values, remove };
 }

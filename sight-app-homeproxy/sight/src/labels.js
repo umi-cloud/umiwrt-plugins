@@ -20,6 +20,12 @@ const DNS_PROVIDERS = { '1.1.1.1': 'Cloudflare', '8.8.8.8': 'Google', '208.67.22
 export const dnsLabel = v => v === 'wan' ? t('Uplink DNS (from WAN)') : DNS_PROVIDERS[v] ? `${t(DNS_PROVIDERS[v])} (${v})` : v;
 export const udpLabel = v => v === SAME ? t('Same as main node') : v === OFF ? t('Go out directly') : v;
 export const portsLabel = p => ({ common: t('Common ports'), all: t('All ports'), custom: t('Custom…') }[p]);
+export const proxyModeLabel = m => ({ redirect_tproxy: t('Redirect + TProxy (default)'), redirect_tun: t('Redirect + TUN'), tun: t('TUN') }[m] || m);
+export const proxyModeHint = m => ({
+	redirect_tproxy: t('TCP uses Redirect and UDP uses TProxy. Lowest overhead; requires kmod-nft-tproxy for UDP.'),
+	redirect_tun: t('TCP uses Redirect and UDP uses TUN. Requires kmod-tun.'),
+	tun: t('Both TCP and UDP go through a virtual TUN interface. Best compatibility for games and containers; requires kmod-tun.'),
+}[m] || '');
 
 /* 自定义分流 */
 export const outboundName = (custom, o) => o === DIRECT ? t('Direct') : o === BLOCK ? t('Block traffic') : find(custom, 'outbound', o)?.label || o;

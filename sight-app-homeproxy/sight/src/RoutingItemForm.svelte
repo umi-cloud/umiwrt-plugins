@@ -1,23 +1,21 @@
 <script>
 	import { untrack } from 'svelte';
-	import { t, useEditor, Input, Select, Checkbox, Field, FormActions, ErrorSummary, Disclosure, RadioGroup } from '@sight/sdk';
+	import { t, Input, Select, Checkbox, Field, FormActions, ErrorSummary, Disclosure, RadioGroup } from '@sight/sdk';
 	import { URLTEST } from './constants.js';
-import { outboundForm, rulesetForm, dnsForm, planOutbound, planRuleset, planDns, validateOutbound, validateRuleset, validateDns, parseDnsAddress, guessFormat, DIRECT, BUILTIN_DNS } from './routing.js';
-import { dnsName, kindName } from './labels.js';
-import { showErrors } from './draft.svelte.js';
+	import { outboundForm, rulesetForm, dnsForm, planOutbound, planRuleset, planDns, validateOutbound, validateRuleset, validateDns, parseDnsAddress, guessFormat, DIRECT, BUILTIN_DNS } from './routing.js';
+	import { dnsName, kindName } from './labels.js';
+	import { createForm, showErrors } from './draft.svelte.js';
 
 	/* 出站 / 规则集 / DNS 服务器表单（放在自定义分流的抽屉里）。kind 为 outbound | ruleset | dns，raw 为原有节，新建为空。 */
 	let { kind, raw = null, custom, nodes, locked = false, saving = false, onsubmit, oncancel } = $props();
 	/* 打开抽屉时取一次初值，之后页面数据重载不影响正在编辑的表单；新出站默认选还没有出站使用的节点 */
 	const id = untrack(() => raw?.['.name'] || '');
-	const form = $state(untrack(() => {
+	const draft = createForm(() => {
 		const f = { outbound: outboundForm, ruleset: rulesetForm, dns: dnsForm }[kind](raw || {});
 		if (!raw && kind === 'outbound') f.node = nodes.find(n => !custom.outbounds.some(o => o.node === n.id))?.id || '';
 		return f;
-	}));
-	const baseline = JSON.stringify(form);
-	const dirty = $derived(JSON.stringify(form) !== baseline);
-	useEditor(() => ({ dirty }));
+	});
+	const form = draft.value;
 	let errors = $state([]), summary = $state(), advancedOpen = $state(false);
 	const fid = k => `hp-${kind}-${k}`;
 	const err = k => errors.find(e => e.field === fid(k))?.text || '';
@@ -139,7 +137,7 @@ import { showErrors } from './draft.svelte.js';
 	{/if}
 
 	<Checkbox bind:checked={form.enabled} disabled={locked}>{t('Turned on')}</Checkbox>
-	<FormActions busy={saving} disabled={locked || (!dirty && !!raw)} {oncancel} saveLabel={raw ? t('Save') : t('Add')}
+	<FormActions busy={saving} disabled={locked || (!draft.dirty && !!raw)} {oncancel} saveLabel={raw ? t('Save') : t('Add')}
 		description={t('Changes take effect when you save. If the device becomes unreachable, they roll back automatically.')} />
 </form>
 

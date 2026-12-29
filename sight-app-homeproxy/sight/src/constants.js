@@ -14,6 +14,11 @@ export const CUSTOM = 'custom';
 
 export const MODES = ['bypass_mainland_china', 'gfwlist', 'proxy_mainland_china', 'global'];
 export const DEFAULT_MODE = 'bypass_mainland_china';
+/* 代理模式：redirect_tproxy（TCP Redirect + UDP TProxy）、redirect_tun（TCP Redirect + UDP TUN）、tun（全 TUN） */
+export const PROXY_MODES = ['redirect_tproxy', 'redirect_tun', 'tun'];
+export const DEFAULT_PROXY_MODE = 'redirect_tproxy';
+/* 每日定时更新默认小时（0–23） */
+export const DEFAULT_AUTO_UPDATE_TIME = '2';
 /* 切到自定义分流时按当前模式给出最接近的模板 */
 export const TEMPLATE_BY_MODE = { bypass_mainland_china: 'bypass_china', gfwlist: 'bypass_china', global: 'global' };
 

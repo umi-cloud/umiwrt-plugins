@@ -1,5 +1,5 @@
 /*
- * 规则库的版本与更新状态：状态卡（当前模式缺少的规则库）与「规则」分区共用，由页面创建一份。
+ * 规则库的版本与更新状态：状态卡（当前模式缺少的规则库）与「分流」分区底部共用，由页面创建一份。
  */
 import { errorText } from '@sight/sdk';
 import { missingResources } from './resources.js';

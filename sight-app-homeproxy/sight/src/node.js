@@ -9,8 +9,8 @@ import { SS_METHODS } from './sharelink.js';
 import { isPort, isUint, base64Bytes, planOptions } from './validators.js';
 
 export { SS_METHODS };
-/* 编辑表单管理的协议；其它协议（anytls、wireguard 等，来自分享链接或订阅）只能改名称、地址与端口 */
-export const NODE_TYPES = ['shadowsocks', 'vmess', 'vless', 'trojan', 'hysteria2', 'tuic', 'socks', 'http'];
+/* 编辑表单管理的协议；其它协议（wireguard、ssh 等，来自分享链接或订阅）只能改名称、地址与端口 */
+export const NODE_TYPES = ['shadowsocks', 'vmess', 'vless', 'trojan', 'hysteria2', 'tuic', 'anytls', 'socks', 'http'];
 /* 需要 sing-box 带 with_quic 编译 */
 export const QUIC_TYPES = ['hysteria2', 'tuic'];
 export const TRANSPORTS = ['', 'ws', 'grpc', 'http', 'httpupgrade'];
@@ -24,8 +24,8 @@ export const TUIC_CONGESTION = ['cubic', 'new_reno', 'bbr'];
 export const TUIC_RELAY = ['', 'native', 'quic'];
 export const HY2_OBFS = ['', 'salamander'];
 
-const TLS_TYPES = ['vmess', 'vless', 'trojan', 'hysteria2', 'tuic', 'http'];
-const TLS_REQUIRED = ['hysteria2', 'tuic'];
+const TLS_TYPES = ['vmess', 'vless', 'trojan', 'hysteria2', 'tuic', 'anytls', 'http'];
+const TLS_REQUIRED = ['hysteria2', 'tuic', 'anytls'];
 const TRANSPORT_TYPES = ['vmess', 'vless', 'trojan'];
 /* 2022 系列方法的密钥是固定字节数的 Base64 */
 const SS_KEY_BYTES = { '2022-blake3-aes-128-gcm': 16, '2022-blake3-aes-256-gcm': 32, '2022-blake3-chacha20-poly1305': 32 };
@@ -34,7 +34,8 @@ const BOOLS = ['udp_over_tcp', 'tuic_enable_zero_rtt', 'tls', 'tls_insecure', 't
 const LISTS = ['tls_alpn', 'http_host', 'hysteria_hopping_port'];
 const STRINGS = ['username', 'password', 'uuid', 'shadowsocks_encrypt_method', 'shadowsocks_plugin', 'shadowsocks_plugin_opts', 'socks_version',
 	'vmess_encrypt', 'vmess_alterid', 'vless_flow', 'packet_encoding', 'hysteria_obfs_type', 'hysteria_obfs_password', 'hysteria_up_mbps',
-	'hysteria_down_mbps', 'hysteria_hop_interval', 'tuic_congestion_control', 'tuic_udp_relay_mode', 'tuic_heartbeat', 'tls_sni', 'tls_utls',
+	'hysteria_down_mbps', 'hysteria_hop_interval', 'tuic_congestion_control', 'tuic_udp_relay_mode', 'tuic_heartbeat',
+	'anytls_idle_session_check_interval', 'anytls_idle_session_timeout', 'anytls_min_idle_session', 'tls_sni', 'tls_utls',
 	'tls_reality_public_key', 'tls_reality_short_id', 'transport', 'ws_host', 'ws_path', 'websocket_early_data', 'websocket_early_data_header',
 	'grpc_servicename', 'http_path', 'httpupgrade_host'];
 const FIELDS = Object.fromEntries([...STRINGS.map(k => [k, 'string']), ...BOOLS.map(k => [k, 'bool']), ...LISTS.map(k => [k, 'list'])]);
@@ -80,12 +81,13 @@ export function applicable(f) {
 			if (f.hysteria_hopping_port.length) add('hysteria_hop_interval');
 			break;
 		case 'tuic': add('uuid', 'password', 'tuic_congestion_control', 'tuic_udp_relay_mode', 'tuic_enable_zero_rtt', 'tuic_heartbeat'); break;
+		case 'anytls': add('password', 'anytls_idle_session_check_interval', 'anytls_idle_session_timeout', 'anytls_min_idle_session'); break;
 	}
 	if (hasTls(f.type)) {
 		add('tls');
 		if (f.tls || tlsRequired(f.type)) {
 			add('tls_sni', 'tls_insecure', 'tls_alpn');
-			if (!tlsRequired(f.type)) add('tls_utls');
+			if (!QUIC_TYPES.includes(f.type)) add('tls_utls');
 			if (f.type === 'vless') add('tls_reality');
 			if (f.type === 'vless' && f.tls_reality) add('tls_reality_public_key', 'tls_reality_short_id');
 		}
@@ -138,12 +140,13 @@ export function validateNode(f, features = {}) {
 		if (!val('uuid')) err('uuid', 'Enter the UUID');
 		else if (!UUID.test(val('uuid'))) err('uuid', 'Enter a UUID such as 0b6a8c1e-1d2f-4a3b-9c8d-7e6f5a4b3c2d');
 	}
-	const passwordRequired = f.type === 'trojan' || (f.type === 'shadowsocks' && f.shadowsocks_encrypt_method !== 'none');
+	const passwordRequired = f.type === 'trojan' || f.type === 'anytls' || (f.type === 'shadowsocks' && f.shadowsocks_encrypt_method !== 'none');
 	if (keys.has('password') && passwordRequired && !val('password')) err('password', 'Enter the password');
 	const keyBytes = SS_KEY_BYTES[f.shadowsocks_encrypt_method];
 	if (f.type === 'shadowsocks' && keyBytes && val('password') && !val('password').split(':').every(p => base64Bytes(p)?.length === keyBytes))
 		err('password', 'This encryption method needs a %d-byte key in Base64', keyBytes);
-	for (const k of ['vmess_alterid', 'hysteria_up_mbps', 'hysteria_down_mbps', 'hysteria_hop_interval', 'tuic_heartbeat', 'websocket_early_data'])
+	for (const k of ['vmess_alterid', 'hysteria_up_mbps', 'hysteria_down_mbps', 'hysteria_hop_interval', 'tuic_heartbeat',
+		'anytls_idle_session_check_interval', 'anytls_idle_session_timeout', 'anytls_min_idle_session', 'websocket_early_data'])
 		if (keys.has(k) && val(k) && !isUint(val(k))) err(k, 'Enter a whole number');
 	if (keys.has('hysteria_obfs_password') && !val('hysteria_obfs_password')) err('hysteria_obfs_password', 'Enter the obfuscation password');
 	if (keys.has('hysteria_hopping_port') && !f.hysteria_hopping_port.every(p => /^\d{1,5}(:\d{1,5})?$/.test(String(p).trim())))
