@@ -1,7 +1,7 @@
 {
 	"id": "ddns",
 	"sdk": 1,
-	"version": "1.2.0+c0e1b024",
+	"version": "1.2.0+b940db8a",
 	"path": "/ddns",
 	"title": "DDNS",
 	"description": "Automatically update domain records whenever your public IP address changes.",
@@ -12,6 +12,28 @@
 	"css": "page.css",
 	"locales": {
 		"zh": "zh.json"
+	},
+	"navLocales": {
+		"zh": {
+			"DDNS": "DDNS",
+			"Automatically update domain records whenever your public IP address changes.": "公网 IP 变化时自动更新域名解析记录，便于远程访问。",
+			"Enabled": "启用",
+			"Provider": "服务商",
+			"Domain": "域名",
+			"Lookup host": "查询主机",
+			"IPv6": "IPv6",
+			"IP source": "IP 来源",
+			"Network": "网络",
+			"Interface": "接口",
+			"Detection URL": "检测地址",
+			"Check interval": "检查间隔",
+			"Check interval unit": "检查间隔单位",
+			"Forced update interval": "强制更新间隔",
+			"Forced update interval unit": "强制更新间隔单位",
+			"Use HTTPS": "使用 HTTPS",
+			"CA certificates": "CA 证书",
+			"DNS server": "DNS 服务器"
+		}
 	},
 	"changes": {
 		"ddns": {

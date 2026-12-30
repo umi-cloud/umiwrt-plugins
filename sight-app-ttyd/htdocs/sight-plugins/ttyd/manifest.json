@@ -1,7 +1,7 @@
 {
 	"id": "ttyd",
 	"sdk": 1,
-	"version": "1.0.0+346086cb",
+	"version": "1.0.0+fd8c6f0e",
 	"path": "/ttyd",
 	"title": "Terminal",
 	"description": "Open a secure web terminal to the router shell right in your browser.",
@@ -12,5 +12,11 @@
 	"css": "page.css",
 	"locales": {
 		"zh": "zh.json"
+	},
+	"navLocales": {
+		"zh": {
+			"Terminal": "终端",
+			"Open a secure web terminal to the router shell right in your browser.": "在浏览器中直接打开路由器命令行终端，无需额外 SSH 客户端。"
+		}
 	}
 }

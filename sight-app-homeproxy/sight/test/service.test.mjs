@@ -196,3 +196,36 @@ test('sing-box 二进制更新：状态机、镜像校验、参数传递与上�
 		delete globalThis.sessionStorage;
 	}
 });
+
+test('批量合并：load、resourceVersions、domainLists、importNodes 与 removeNodes 走 client.batch', async () => {
+	const batches = [];
+	const client = {
+		call: async () => { throw new Error('unexpected single call'); },
+		batch: async calls => {
+			batches.push(calls);
+			return calls.map(([o, m, p]) => {
+				if (o === 'sight.homeproxy' && m === 'singbox_get_features') return { ok: true, value: { version: '1.14.12' } };
+				if (o === 'uci' && m === 'get') return { ok: true, value: { values: cfg } };
+				if (o === 'service' && m === 'list') return { ok: true, value: { homeproxy: { instances: { 'sing-box-c': { running: true } } } } };
+				if (o === 'sight.homeproxy' && m === 'resources_get_version') return { ok: true, value: { version: p.type + '-v1' } };
+				if (o === 'sight.homeproxy' && m === 'acllist_read') return { ok: true, value: { content: 'example.com\n' } };
+				return { ok: true, value: {} };
+			});
+		},
+	};
+	const uci = { _client: client, set: async () => {}, remove: async () => {}, add: async () => {} };
+	const svc = createHomeProxy(client, uci);
+	const loaded = await svc.load();
+	assert.equal(loaded.version, '1.14.12');
+	assert.equal(loaded.running, true);
+	assert.equal(batches.length, 1);
+	assert.equal(batches[0].length, 3);
+
+	const rv = await svc.resourceVersions();
+	assert.equal(rv.china_ip4, 'china_ip4-v1');
+	const dl = await svc.domainLists();
+	assert.deepEqual(dl.proxy_list, ['example.com']);
+	await svc.importNodes([{ type: 'socks' }, { type: 'http' }], { importSettings: { allowInsecure: false, packetEncoding: '' }, custom: { order: [] } });
+	await svc.removeNodes(['n4', 'n5'], { mainNode: 'n1', udpNode: '', used: [], rawUrltestNodes: [], lastNode: '' });
+	assert.equal(batches.length, 5);
+});

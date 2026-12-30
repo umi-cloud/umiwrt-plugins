@@ -204,3 +204,29 @@ test('服务：补日志上限按原配置以 edit 模式批量重建', async ()
 	assert.deepEqual(args.items[0].body.HostConfig.LogConfig, { Type: 'json-file', Config: { 'max-size': '10m', 'max-file': '3' } });
 	assert.equal(args.items[0].body.HostConfig.RestartPolicy.Name, 'no');
 });
+
+test('批量合并：load 单次 batch 拉取核心信息并向 root_status 复用 root/driver', async () => {
+	const batches = [], calls = [];
+	const client = {
+		batch: async list => {
+			batches.push(list);
+			return list.map(([o, m]) => {
+				if (o === 'sight.docker' && m === 'version') return { ok: true, value: { code: 200, body: { Version: '29' } } };
+				if (o === 'sight.docker' && m === 'info') return { ok: true, value: { code: 200, body: { ServerVersion: '29', DockerRootDir: '/mnt/docker', Driver: 'overlay2', ContainersRunning: 1, Containers: 1 } } };
+				if (o === 'sight.docker.container' && m === 'list') return { ok: true, value: { code: 200, body: [] } };
+				if (o === 'sight.docker.image' && m === 'list') return { ok: true, value: { code: 200, body: [] } };
+				if (o === 'sight.docker.network' && m === 'list') return { ok: true, value: { code: 200, body: [] } };
+				if (o === 'sight.docker.volume' && m === 'list') return { ok: true, value: { code: 200, body: { Volumes: [] } } };
+				if (o === 'sight.docker' && m === 'compose_list') return { ok: true, value: { available: true, projects: [] } };
+				if (o === 'sight.docker' && m === 'check_list') return { ok: true, value: { images: {} } };
+				return { ok: true, value: {} };
+			});
+		},
+		call: async (o, m, p) => { calls.push([o, m, p]); return { root: p?.root || '/mnt/docker', fstype: 'ext4' }; },
+	};
+	const d = await createDocker(client, {}).load();
+	assert.equal(batches.length, 1);
+	assert.equal(batches[0].length, 8);
+	assert.equal(d.reachable, true);
+	assert.deepEqual(calls, [['sight.docker', 'root_status', { root: '/mnt/docker', driver: 'overlay2' }]]);
+});

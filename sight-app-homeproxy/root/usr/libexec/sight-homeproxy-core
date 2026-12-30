@@ -63,24 +63,23 @@ detect_arch() {
 		*) echo "" ;;
 	esac
 }
-# 不同架构在 SagerNet/sing-box Release 中资产命名略有差异，按优先顺序列出候选文件名
+# OpenWrt 使用 musl libc，主流架构必须下载 -musl 静态编译包（无后缀包为 glibc 动态链接，无法运行）
 asset_candidates() {
 	local ver="$1" arch="$2"
 	case "$arch" in
 		arm64|amd64|armv7|386|riscv64|loong64)
-			printf '%s\n' \
-				"sing-box-${ver}-linux-${arch}-musl.tar.gz" \
-				"sing-box-${ver}-linux-${arch}.tar.gz"
+			printf '%s\n' "sing-box-${ver}-linux-${arch}-musl.tar.gz"
 			;;
 		mipsle)
-			printf '%s\n' \
-				"sing-box-${ver}-linux-mipsle-softfloat-musl.tar.gz" \
-				"sing-box-${ver}-linux-mipsle.tar.gz"
+			printf '%s\n' "sing-box-${ver}-linux-mipsle-softfloat-musl.tar.gz"
 			;;
 		*)
 			printf '%s\n' "sing-box-${ver}-linux-${arch}.tar.gz"
 			;;
 	esac
+}
+ver_minor() {
+	printf '%s' "$1" | sed -n 's/^\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p'
 }
 # 为 GitHub URL 拼接可选镜像前缀（如 https://ghfast.top/）
 apply_mirror() {
@@ -95,17 +94,31 @@ apply_mirror() {
 	fi
 }
 fetch_file() {
-	local out="$1" url="$2" timeout="${3:-60}"
-	if [ -x /usr/bin/curl ]; then
-		/usr/bin/curl -fsSL --connect-timeout 15 --max-time "$timeout" -A "sight-homeproxy" -o "$out" -- "$url"
-	elif [ -x /usr/bin/wget ]; then
-		/usr/bin/wget --timeout=15 --tries=2 --max-redirect=5 -q -O "$out" -- "$url"
-	elif [ -x /bin/uclient-fetch ]; then
-		/bin/uclient-fetch -T 20 -q -O "$out" -- "$url"
-	else
-		echo "No HTTP client (curl/wget/uclient-fetch) available." >&2
-		return 127
-	fi
+	local out="$1" url="$2" timeout="${3:-60}" tries="${4:-1}"
+	local i=1 rc=1
+	while [ "$i" -le "$tries" ]; do
+		rm -f "$out"
+		if [ -x /usr/bin/curl ]; then
+			/usr/bin/curl -fsSL --connect-timeout 15 --max-time "$timeout" -A "sight-homeproxy" -o "$out" -- "$url"
+			rc=$?
+		elif [ -x /usr/bin/wget ]; then
+			/usr/bin/wget --timeout=15 --tries=1 --max-redirect=5 -q -O "$out" -- "$url"
+			rc=$?
+		elif [ -x /bin/uclient-fetch ]; then
+			/bin/uclient-fetch -T 20 -q -O "$out" -- "$url"
+			rc=$?
+		else
+			echo "No HTTP client (curl/wget/uclient-fetch) available." >&2
+			return 127
+		fi
+		[ "$rc" -eq 0 ] && return 0
+		if [ "$i" -lt "$tries" ]; then
+			echo "Download attempt $i/$tries failed (exit $rc), retrying in 2s..." >&2
+			sleep 2
+		fi
+		i=$((i + 1))
+	done
+	return "$rc"
 }
 read_magic() {
 	local file="$1" bytes="$2"
@@ -148,10 +161,10 @@ fetch_latest_github() {
 	return 1
 }
 
-# 校验候选二进制（ELF 魔数 + version + 现有配置 check），备份旧版到 tmpfs 并替换，重启失败自动回滚
+# 校验候选二进制（ELF 魔数 + version + 同系列配置 check），备份旧版到 tmpfs 并替换，重启失败自动回滚
 install_binary() {
 	local candidate="$1"
-	local magic new_ver was_running=0
+	local magic old_ver new_ver old_mm new_mm was_running=0
 	restarted=false
 	restart_failed=false
 
@@ -165,17 +178,24 @@ install_binary() {
 
 	new_ver="$(bin_version "$candidate")"
 	if [ -z "$new_ver" ]; then
-		echo "Binary failed to execute 'sing-box version' (wrong architecture or corrupted file)."
+		echo "Binary failed to execute 'sing-box version' (wrong architecture or incompatible libc)."
 		"$candidate" version 2>&1 || true
 		return 1
 	fi
 	echo "Verified binary: sing-box $new_ver"
 
+	old_ver="$(bin_version "$BIN")"
+	old_mm="$(ver_minor "$old_ver")"
+	new_mm="$(ver_minor "$new_ver")"
 	if [ -s "$CFG" ]; then
-		echo "Checking compatibility with current HomeProxy configuration..."
-		if ! "$candidate" check -c "$CFG" 2>&1; then
-			echo "Configuration check failed; keeping existing binary unchanged."
-			return 1
+		if [ -z "$old_mm" ] || [ "$old_mm" = "$new_mm" ]; then
+			echo "Checking compatibility with current HomeProxy configuration..."
+			if ! "$candidate" check -c "$CFG" 2>&1; then
+				echo "Configuration check failed; keeping existing binary unchanged."
+				return 1
+			fi
+		else
+			echo "Sing-box minor version changed ($old_ver -> $new_ver); config will be regenerated on restart."
 		fi
 	fi
 
@@ -213,10 +233,12 @@ install_binary() {
 	fi
 	chmod 0755 "$BIN.new"
 	mv -f "$BIN.new" "$BIN"
+	# 替换完成后立即释放 /tmp 中的临时二进制，减少重启 sing-box 时的内存峰值
+	rm -f "$candidate"
 
 	if [ "$was_running" = 1 ]; then
 		if /etc/init.d/homeproxy start 2>&1; then
-			sleep 2
+			sleep 3
 			if client_running; then
 				restarted=true
 			else
@@ -346,7 +368,7 @@ case "$action" in
 						raw_url="https://github.com/SagerNet/sing-box/releases/download/v${ver}/${asset}"
 						dl_url="$(apply_mirror "$raw_url")"
 						echo "Downloading $dl_url ..."
-						if fetch_file "$WORK/pkg.tar.gz" "$dl_url" 180; then
+						if fetch_file "$WORK/pkg.tar.gz" "$dl_url" 180 3; then
 							downloaded=1
 							break
 						fi

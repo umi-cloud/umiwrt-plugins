@@ -8,7 +8,7 @@
  * 本文件只有客户端（createDocker）与错误转换；各领域的纯函数按页面拆在 containers / create / images / logs / resources /
  * compose / storage / settings，编辑重建在 recreate.js，docker run 命令导入在 dockerRun.js。
  */
-import { probe } from '@sight/sdk/lib';
+import { probe, notInstalled } from '@sight/sdk/lib';
 import { recreateBody, formFromInspect, buildEdit } from './recreate.js';
 import { projectsOf } from './compose.js';
 import { ACTIONS, RESTART_POLICIES, shape, detailOf } from './containers.js';
@@ -70,33 +70,89 @@ export function createDocker(client, uci) {
 		return r || {};
 	};
 	/* 列表接口给出镜像 ID 的容器（所用标签已移到新镜像）：从 inspect 取创建时的镜像引用 */
-	const resolveRefs = containers => Promise.all(containers.filter(c => !c.ref && IMAGE_ID_RE.test(c.image)).map(async c => {
-		const r = await call('sight.docker.container', 'inspect', { id: c.id, query: {} }).catch(() => null);
-		c.ref = imageRefOf(r?.Config?.Image);
-	}));
+	const resolveRefs = async containers => {
+		const need = containers.filter(c => !c.ref && IMAGE_ID_RE.test(c.image));
+		if (!need.length) return;
+		if (typeof client.batch === 'function' && need.length > 1) {
+			const res = await client.batch(need.map(c => ['sight.docker.container', 'inspect', { id: c.id, query: {} }]));
+			need.forEach((c, i) => {
+				if (!res[i]?.ok) return;
+				try { c.ref = imageRefOf(unwrap(res[i].value)?.Config?.Image); } catch { /* 忽略单个 inspect 失败 */ }
+			});
+			return;
+		}
+		await Promise.all(need.map(async c => {
+			const r = await call('sight.docker.container', 'inspect', { id: c.id, query: {} }).catch(() => null);
+			c.ref = imageRefOf(r?.Config?.Image);
+		}));
+	};
 	return {
 		/**
 		 * @returns {Promise<null | { reachable: false, error: string } | { reachable: true, info, containers, images, disk, storage, checks, networks, volumes, compose }>}
 		 * null = 后端对象不存在（插件不完整）；网络、卷、Compose 读取失败时对应字段为 { error }；checks 为最近一次检查更新的结果
 		 */
 		async load() {
-			const version = await probe(client, 'sight.docker', 'version');
-			if (!version) return null;
-			if (version.code >= 300) return { reachable: false, error: version.body?.message || '' };
 			const soft = p => p.catch(e => ({ error: e?.message || String(e) }));
-			/* 不在主列表加载时调用 /system/df，避免扫描磁盘阻塞单线程 rpcd；由存储页按需加载 */
-			const [info, containers, images, networks, volumes, compose, checks, rootStatus] = await Promise.all([
-				call('sight.docker', 'info'),
-				call('sight.docker.container', 'list', { query: { all: true } }),
-				call('sight.docker.image', 'list', {}),
-				soft(call('sight.docker.network', 'list', { query: {} })),
-				soft(call('sight.docker.volume', 'list', { query: {} })),
-				soft(sight('compose_list')),
-				sight('check_list').then(r => r.images || {}).catch(() => ({})),
-				sight('root_status').catch(() => null),
-			]);
+			let version, info, containers, images, networks, volumes, compose, checks;
+			if (typeof client.batch === 'function') {
+				const b = await client.batch([
+					['sight.docker', 'version'],
+					['sight.docker', 'info'],
+					['sight.docker.container', 'list', { query: { all: true } }],
+					['sight.docker.image', 'list', {}],
+					['sight.docker.network', 'list', { query: {} }],
+					['sight.docker.volume', 'list', { query: {} }],
+					['sight.docker', 'compose_list'],
+					['sight.docker', 'check_list'],
+				]);
+				if (!b[0]?.ok) {
+					if (notInstalled(b[0]?.error)) return null;
+					throw b[0]?.error || new Error('Request failed');
+				}
+				version = b[0].value;
+				if (!version) return null;
+				if (version.code >= 300) return { reachable: false, error: version.body?.message || '' };
+				const reqUnwrap = entry => {
+					if (!entry?.ok) throw entry?.error || new Error('Request failed');
+					return unwrap(entry.value);
+				};
+				const softUnwrap = entry => {
+					if (!entry?.ok) return { error: entry?.error?.message || String(entry?.error || 'Request failed') };
+					try { return unwrap(entry.value); } catch (e) { return { error: e?.message || String(e) }; }
+				};
+				const softSight = entry => {
+					if (!entry?.ok) return { error: entry?.error?.message || String(entry?.error || 'Request failed') };
+					const e = replyError(entry.value);
+					return e ? { error: e.message } : (entry.value || {});
+				};
+				info = reqUnwrap(b[1]);
+				containers = reqUnwrap(b[2]);
+				images = reqUnwrap(b[3]);
+				networks = softUnwrap(b[4]);
+				volumes = softUnwrap(b[5]);
+				compose = softSight(b[6]);
+				checks = b[7]?.ok && !replyError(b[7].value) ? (b[7].value?.images || {}) : {};
+			} else {
+				version = await probe(client, 'sight.docker', 'version');
+				if (!version) return null;
+				if (version.code >= 300) return { reachable: false, error: version.body?.message || '' };
+				/* 不在主列表加载时调用 /system/df，避免扫描磁盘阻塞单线程 rpcd；由存储页按需加载 */
+				[info, containers, images, networks, volumes, compose, checks] = await Promise.all([
+					call('sight.docker', 'info'),
+					call('sight.docker.container', 'list', { query: { all: true } }),
+					call('sight.docker.image', 'list', {}),
+					soft(call('sight.docker.network', 'list', { query: {} })),
+					soft(call('sight.docker.volume', 'list', { query: {} })),
+					soft(sight('compose_list')),
+					sight('check_list').then(r => r.images || {}).catch(() => ({})),
+				]);
+			}
 			const shaped = shape(containers, images);
-			await resolveRefs(shaped.containers);
+			const rootParams = info.DockerRootDir ? { root: info.DockerRootDir, ...(info.Driver ? { driver: info.Driver } : {}) } : {};
+			const [, rootStatus] = await Promise.all([
+				resolveRefs(shaped.containers),
+				sight('root_status', rootParams).catch(() => null),
+			]);
 			const vols = volumes.error ? volumes : volumesOf(volumes, null, shaped.containers);
 			return {
 				reachable: true,

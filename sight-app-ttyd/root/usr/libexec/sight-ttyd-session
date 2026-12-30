@@ -104,7 +104,7 @@ if (!proc) {
 session.pid = proc.pid();
 save();
 
-let ticks = 0, kill_sent = 0;
+let kill_sent = 0;
 function terminate(reason) {
 	if (!kill_sent) {
 		session.reason ??= reason;
@@ -115,18 +115,21 @@ function terminate(reason) {
 	}
 }
 
-/* 启动期每 150ms 探测监听就绪与中止标记；就绪后约每秒检查一次连接与超时 */
-uloop.interval(150, () => {
+/* 启动期每 150ms 探测监听就绪；就绪后降频到每 1s 检查中止标记与连接超时，减少空闲唤醒 */
+let timer = null;
+function step() {
 	if (session.state == 'ended') return;
-	ticks++;
-	if (access(stop_file)) { terminate('stopped'); return; }
-	if (kill_sent) { terminate(session.reason); return; }
+	if (access(stop_file)) { terminate('stopped'); timer.set(150); return; }
+	if (kill_sent) { terminate(session.reason); timer.set(150); return; }
 	if (session.state == 'starting') {
-		if (listening(session.port)) { session.state = 'ready'; save(); }
-		else if (time() - started >= LISTEN_TIMEOUT) { terminate('failed'); return; }
+		if (listening(session.port)) { session.state = 'ready'; save(); timer.set(1000); return; }
+		if (time() - started >= LISTEN_TIMEOUT) { terminate('failed'); timer.set(150); return; }
+		timer.set(150);
+		return;
 	}
-	if (session.state != 'ready' || (ticks % 6) != 0) return;
 	if (!session.connected && has_child(session.pid)) { session.connected = time(); save(); }
-	if (!session.connected && time() - started >= CONNECT_TIMEOUT) terminate('timeout');
-});
+	if (!session.connected && time() - started >= CONNECT_TIMEOUT) { terminate('timeout'); timer.set(150); return; }
+	timer.set(1000);
+}
+timer = uloop.timer(150, step);
 uloop.run();

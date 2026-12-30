@@ -6,7 +6,7 @@
  * 地址来源只管理 network / web 两种；interface、script 等其他来源整组保持原样。
  * 本机当前地址由 sight.ddns 的 get_current_ip 按条目配置检测，与更新进程同一套逻辑。
  */
-import { isHostname, isIPv4, isIPv6, probe, ignoreNotFound } from '@sight/sdk/lib';
+import { isHostname, isIPv4, isIPv6, probe, notInstalled, ignoreNotFound } from '@sight/sdk/lib';
 
 /* 启动项操作走宿主自带的 sight 对象（sight ≥ 0.4.0，包依赖已约束） */
 async function initAction(client, name, action) {
@@ -157,15 +157,36 @@ export function createDdns(client, uci) {
 		validate, plan,
 		/** @returns {Promise<null | object>} null = 未安装 */
 		async load() {
-			const state = await probe(client, 'sight.ddns', 'get_ddns_state');
-			if (!state) return null;
-			const [cfg, status, dir, network] = await Promise.all([
-				uci.load('ddns'),
-				client.call('sight.ddns', 'get_services_status').catch(() => null),
-				/* 服务商目录不存在视为没有预置服务商；其它读取失败单独标记，不当作空列表 */
-				client.call('file', 'list', { path: '/usr/share/ddns/default' }).catch(e => e?.status === 4 ? { entries: [] } : null),
-				uci.load('network').catch(() => ({})),
-			]);
+			let state, cfg, status, dir, network;
+			if (typeof client.batch === 'function' && uci._client === client) {
+				const [stateRes, cfgRes, statusRes, dirRes, netRes] = await client.batch([
+					['sight.ddns', 'get_ddns_state'],
+					['uci', 'get', { config: 'ddns' }],
+					['sight.ddns', 'get_services_status'],
+					['file', 'list', { path: '/usr/share/ddns/default' }],
+					['uci', 'get', { config: 'network' }],
+				]);
+				if (!stateRes?.ok) {
+					if (notInstalled(stateRes?.error)) return null;
+					throw stateRes?.error || new Error('Request failed');
+				}
+				state = stateRes.value;
+				if (!cfgRes?.ok) throw cfgRes?.error || new Error('Request failed');
+				cfg = cfgRes.value?.values || {};
+				status = statusRes?.ok ? statusRes.value : null;
+				dir = dirRes?.ok ? dirRes.value : (dirRes?.error?.status === 4 ? { entries: [] } : null);
+				network = netRes?.ok ? (netRes.value?.values || {}) : {};
+			} else {
+				state = await probe(client, 'sight.ddns', 'get_ddns_state');
+				if (!state) return null;
+				[cfg, status, dir, network] = await Promise.all([
+					uci.load('ddns'),
+					client.call('sight.ddns', 'get_services_status').catch(() => null),
+					/* 服务商目录不存在视为没有预置服务商；其它读取失败单独标记，不当作空列表 */
+					client.call('file', 'list', { path: '/usr/share/ddns/default' }).catch(e => e?.status === 4 ? { entries: [] } : null),
+					uci.load('network').catch(() => ({})),
+				]);
+			}
 			const services = Object.values(cfg).filter(s => s['.type'] === 'service').map(s => ({
 				id: s['.name'], name: s['.name'], enabled: s.enabled === '1', ipv6: s.use_ipv6 === '1',
 				provider: s.service_name ? s.service_name : s.update_url ? 'custom' : s.update_script ? 'script' : '',

@@ -23,12 +23,50 @@
 			if (baseline) { form = JSON.parse(baseline); blockedDraft = ''; allowedDraft = ''; errors = []; }
 		}
 	});
-	let alive = true, version = 0, timer;
-	onDestroy(() => { alive = false; version++; clearTimeout(timer); });
+	let alive = true, version = 0, timer, pollDelay = 0;
+	const onVisible = () => {
+		if (alive && !document.hidden && pollDelay > 0 && !timer) pollStatus();
+	};
+	document.addEventListener('visibilitychange', onVisible);
+	onDestroy(() => { alive = false; version++; clearTimeout(timer); document.removeEventListener('visibilitychange', onVisible); });
+
+	function nextPollDelay(st) {
+		if (!st) return 0;
+		if (st.paused) return Math.min(30000, st.remaining * 1000 + POLL_MS);
+		if (st.state === 'working') return POLL_MS;
+		if (st.state === 'waiting') return 10000;
+		return 0;
+	}
+	function scheduleStatus(st) {
+		clearTimeout(timer);
+		timer = null;
+		pollDelay = nextPollDelay(st);
+		if (pollDelay > 0 && !document.hidden) timer = setTimeout(pollStatus, pollDelay);
+	}
+	async function pollStatus() {
+		timer = null;
+		if (!alive || !data || document.hidden) return;
+		const request = version;
+		const prevWorking = data.status.state === 'working';
+		const prevPaused = data.status.paused;
+		try {
+			const nextStatus = await svc.loadStatus();
+			if (!alive || request !== version || !data) return;
+			/* 更新完成或暂停解除后回读一次完整配置，刷新各拦截列表体积 */
+			if ((prevWorking && nextStatus.state !== 'working') || (prevPaused && !nextStatus.paused)) {
+				await load();
+				return;
+			}
+			data = { ...data, status: nextStatus };
+			scheduleStatus(nextStatus);
+		} catch {
+			if (alive && request === version && data) scheduleStatus(data.status);
+		}
+	}
 
 	async function load({ force = false } = {}) {
 		const request = ++version;
-		clearTimeout(timer);
+		clearTimeout(timer); timer = null; pollDelay = 0;
 		error = '';
 		try {
 			const d = await svc.load();
@@ -38,10 +76,8 @@
 				const next = { forceDns: d.config.forceDns, lists: d.config.lists, blocked: d.config.blocked, allowed: d.config.allowed };
 				if (force || !dirty) form = structuredClone(next);
 				baseline = JSON.stringify(next);
-				/* 下载、处理拦截表期间定时回读状态；等待联网慢速轮询；暂停中到时（最迟 30 秒）回读 */
-				if (d.status.paused) timer = setTimeout(load, Math.min(30000, d.status.remaining * 1000 + POLL_MS));
-				else if (d.status.state === 'working') timer = setTimeout(load, POLL_MS);
-				else if (d.status.state === 'waiting') timer = setTimeout(load, 10000);
+				/* 下载、处理拦截表或限时暂停期间按轻量状态接口轮询，避免反复读取完整 UCI 列表配置 */
+				scheduleStatus(d.status);
 			}
 		} catch (e) { if (alive && request === version) error = errorText(e); }
 	}

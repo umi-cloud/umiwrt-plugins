@@ -15,6 +15,7 @@
 		tolerance: data.urltestTolerance || '',
 	}));
 	const form = draft.value;
+	const selectedSet = $derived(new Set(form.nodes));
 
 	let errors = $state([]), summary = $state(), advancedOpen = $state(false);
 	const fid = k => `hp-urltest-${k}`;
@@ -52,7 +53,7 @@
 		<div class="node-pick">
 			{#each data.nodes as n (n.id)}
 				{@const l = latency[n.id]}
-				<Checkbox checked={form.nodes.includes(n.id)} disabled={locked} onchange={e => toggle(n.id, e.currentTarget.checked)}>
+				<Checkbox checked={selectedSet.has(n.id)} disabled={locked} onchange={e => toggle(n.id, e.currentTarget.checked)}>
 					<span class="pick-row">
 						<span class="pick-name">
 							<strong>{n.label}</strong>

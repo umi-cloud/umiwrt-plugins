@@ -1,7 +1,7 @@
 {
 	"id": "adblock-fast",
 	"sdk": 1,
-	"version": "1.3.1+b9696ffe",
+	"version": "1.3.1+857faf34",
 	"path": "/adblock-fast",
 	"title": "Ad blocking",
 	"description": "Block ads and trackers network-wide using DNS block-lists.",
@@ -12,6 +12,19 @@
 	"css": "page.css",
 	"locales": {
 		"zh": "zh.json"
+	},
+	"navLocales": {
+		"zh": {
+			"Ad blocking": "广告过滤",
+			"Block ads and trackers network-wide using DNS block-lists.": "通过 DNS 拦截规则屏蔽全网设备的广告与跟踪域名。",
+			"Enabled": "启用",
+			"Use the router’s DNS": "使用路由器的 DNS",
+			"Blocked domains": "拦截域名",
+			"Allowed domains": "放行域名",
+			"Name": "名称",
+			"Address": "地址",
+			"Type": "类型"
+		}
 	},
 	"changes": {
 		"adblock-fast": {

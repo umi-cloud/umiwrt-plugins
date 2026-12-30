@@ -7,14 +7,12 @@
 	import { createSubscriptions } from './subscriptions.svelte.js';
 	import ProxyStatus from './ProxyStatus.svelte';
 	import NodesPanel from './NodesPanel.svelte';
-	import RoutingForm from './RoutingForm.svelte';
-	import DomainLists from './DomainLists.svelte';
-	import CustomRouting from './CustomRouting.svelte';
-	import RuleData from './RuleData.svelte';
-	import DeviceAccess from './DeviceAccess.svelte';
-	import SubscriptionsPanel from './SubscriptionsPanel.svelte';
-	import CoreStatus from './CoreStatus.svelte';
-	import LogsPanel from './LogsPanel.svelte';
+	import LazyPanel from './LazyPanel.svelte';
+
+	const loadSubscriptions = () => import('./SubscriptionsPanel.svelte');
+	const loadRouting = () => import('./RoutingTab.svelte');
+	const loadDevices = () => import('./DeviceAccess.svelte');
+	const loadMaintenance = () => import('./MaintenanceTab.svelte');
 
 	/* 页面负责：加载数据、5 分区与地址同步（兼容旧 tab 书签）、配置保存（write）与即时操作（run）、
 	   跨分区共享的规则库与订阅更新任务。顶部状态条常驻，配置保存即生效（带失联回滚）。 */
@@ -139,30 +137,27 @@
 		</div>
 
 		<div {...panel.subscriptions}>
-			<SubscriptionsPanel {...shared} status={subs.status} updating={subs.updating} onupdate={() => { if (!locked) subs.update(); }} onshow={showSource} />
+			{#if section === 'subscriptions'}
+				<LazyPanel load={loadSubscriptions} props={{ ...shared, status: subs.status, updating: subs.updating, onupdate: () => { if (!locked) subs.update(); }, onshow: showSource }} />
+			{/if}
 		</div>
 
 		<div {...panel.routing}>
-			<div class="hp-stack">
-				<RoutingForm {...shared} />
-				{#if isCustom}
-					<CustomRouting {...shared} error={drawerError} />
-				{:else}
-					<DomainLists {...shared} active={section === 'routing'} />
-				{/if}
-				<RuleData {resources} {locked} />
-			</div>
+			{#if section === 'routing'}
+				<LazyPanel load={loadRouting} props={{ shared, isCustom, drawerError, resources, locked }} />
+			{/if}
 		</div>
 
 		<div {...panel.devices}>
-			<DeviceAccess {...shared} active={section === 'devices'} />
+			{#if section === 'devices'}
+				<LazyPanel load={loadDevices} props={{ ...shared, active: true }} />
+			{/if}
 		</div>
 
 		<div {...panel.maintenance}>
-			<div class="hp-stack">
-				<CoreStatus {...shared} active={section === 'maintenance'} />
-				<LogsPanel {...shared} active={section === 'maintenance'} bind:logName />
-			</div>
+			{#if section === 'maintenance'}
+				<LazyPanel load={loadMaintenance} props={{ shared, logName, onlogname: v => logName = v }} />
+			{/if}
 		</div>
 	</div>
 {/if}

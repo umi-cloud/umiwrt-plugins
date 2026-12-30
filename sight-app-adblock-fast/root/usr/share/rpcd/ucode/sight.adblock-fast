@@ -118,6 +118,119 @@ function mem_available() {
 	return m ? int(m[1]) * 1024 : 0;
 }
 
+/* 按文件 (inode, mtime, size) 缓存拦截表头信息与有序性：dnsmasq.servers 头部是放行行（/#），
+   正文按裸域名字节序严格递增；校验通过后用 seek 二分检索（O(log N)，81 ms → ~1 ms），否则自动回退 grep */
+let LIST_INDEX_CACHE = { key: '', meta: null };
+
+function extract_domain(mode, line) {
+	if (!length(line) || substr(line, 0, 1) == '#') return null;
+	if (mode == 'dnsmasq.servers') {
+		if (index(line, 'server=/') != 0 || substr(line, -1) != '/') return null;
+		return substr(line, 8, length(line) - 9);
+	}
+	if (mode == 'dnsmasq.conf') {
+		if (index(line, 'local=/') == 0 && substr(line, -1) == '/') return substr(line, 7, length(line) - 8);
+		if (index(line, 'address=/') == 0 && substr(line, -1) == '/') return substr(line, 9, length(line) - 10);
+		return null;
+	}
+	if (mode == 'dnsmasq.ipset' && index(line, 'ipset=/') == 0) {
+		const rest = substr(line, 7);
+		const p = index(rest, '/');
+		return p > 0 ? substr(rest, 0, p) : null;
+	}
+	if (mode == 'dnsmasq.nftset' && index(line, 'nftset=/') == 0) {
+		const rest = substr(line, 8);
+		const p = index(rest, '/');
+		return p > 0 ? substr(rest, 0, p) : null;
+	}
+	if (substr(mode, 0, 9) == 'smartdns.') return line;
+	return null;
+}
+
+function read_line_at(fd, offset, size) {
+	if (offset < 0 || offset >= size) return null;
+	fd.seek(offset);
+	if (offset > 0) fd.read('line');
+	const pos = fd.tell();
+	if (pos == null || pos >= size) return null;
+	const raw = fd.read('line');
+	return raw ? { pos, line: rtrim(raw, '\r\n') } : null;
+}
+
+function get_list_meta(mode, file) {
+	const st = fs.stat(file);
+	if (!st || st.type != 'file') return null;
+	const key = `${mode}:${file}:${st.inode}:${st.mtime}:${st.size}`;
+	if (LIST_INDEX_CACHE.key == key) return LIST_INDEX_CACHE.meta;
+
+	const fd = fs.open(file, 'r');
+	if (!fd) return null;
+	const allows = {};
+	let body_start = 0;
+	let first_dom = null;
+	for (let raw = fd.read('line'); length(raw); raw = fd.read('line')) {
+		const line = rtrim(raw, '\r\n');
+		if (!length(line) || substr(line, 0, 1) == '#') {
+			body_start = fd.tell();
+			continue;
+		}
+		if (mode == 'dnsmasq.servers' && index(line, 'server=/') == 0 && substr(line, -2) == '/#') {
+			allows[substr(line, 8, length(line) - 10)] = true;
+			body_start = fd.tell();
+			continue;
+		}
+		first_dom = extract_domain(mode, line);
+		break;
+	}
+
+	let sorted = false;
+	const span = st.size - body_start;
+	if (first_dom != null && span > 0) {
+		sorted = true;
+		let prev = first_dom;
+		for (let frac in [0.25, 0.5, 0.75, 0.99]) {
+			const hit = read_line_at(fd, body_start + int(span * frac), st.size);
+			if (!hit) continue;
+			const dom = extract_domain(mode, hit.line);
+			if (dom == null || dom < prev) { sorted = false; break; }
+			prev = dom;
+		}
+	}
+	fd.close();
+	const meta = { size: st.size, body_start, allows, sorted };
+	LIST_INDEX_CACHE = { key, meta };
+	return meta;
+}
+
+function bsearch_domain(fd, mode, start, size, target) {
+	let lo = start, hi = size;
+	while (lo < hi) {
+		const mid = lo + int((hi - lo) / 2);
+		fd.seek(mid);
+		if (mid > start) fd.read('line');
+		const line_pos = fd.tell();
+		if (line_pos == null || line_pos >= hi) {
+			/* 回退到当前区间起点线性扫描末尾残余行（最多 1 行） */
+			fd.seek(lo);
+			for (let raw = fd.read('line'); length(raw); raw = fd.read('line')) {
+				const d = extract_domain(mode, rtrim(raw, '\r\n'));
+				if (d == target) return true;
+				if (d != null && d > target) return false;
+				if (fd.tell() >= hi) break;
+			}
+			return false;
+		}
+		const raw = fd.read('line');
+		if (!raw) return false;
+		const dom = extract_domain(mode, rtrim(raw, '\r\n'));
+		if (dom == null) return false;
+		if (dom == target) return true;
+		if (dom < target) lo = fd.tell();
+		else hi = line_pos;
+	}
+	return false;
+}
+
 const methods = {
 	status: {
 		call: function() {
@@ -144,7 +257,23 @@ const methods = {
 			const file = FILES[c.dns];
 			if (!file) return fail(req, STATUS.NOT_SUPPORTED);
 			if (!fs.access(file)) return fail(req, STATUS.NO_DATA);
-			const rules = map(candidates(c.dns, domain), (d) => ({ d, ...lines(c.dns, d) })), args = [];
+
+			const doms = candidates(c.dns, domain);
+			const meta = get_list_meta(c.dns, file);
+			if (meta?.sorted) {
+				const fd = fs.open(file, 'r');
+				if (fd) {
+					let res = { blocked: false, match: null };
+					for (let d in doms) {
+						if (meta.allows[d]) { res = { blocked: false, match: d }; break; }
+						if (bsearch_domain(fd, c.dns, meta.body_start, meta.size, d)) { res = { blocked: true, match: d }; break; }
+					}
+					fd.close();
+					return res;
+				}
+			}
+
+			const rules = map(doms, (d) => ({ d, ...lines(c.dns, d) })), args = [];
 			for (let r in rules)
 				for (let s in [...r.block, ...(r.allow || [])]) push(args, '-e', shellquote(s));
 			const p = fs.popen(`grep -F -x ${join(' ', args)} ${shellquote(file)} 2>/dev/null`, 'r');

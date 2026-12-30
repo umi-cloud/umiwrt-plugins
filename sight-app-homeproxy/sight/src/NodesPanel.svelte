@@ -2,12 +2,15 @@
 	import { onDestroy } from 'svelte';
 	import { t, requestLeave, Card, Button, Badge, Select, Input, Table, Toolbar, ToggleGroup, Feedback, Drawer, Dialog } from '@sight/sdk';
 	import { URLTEST } from './constants.js';
-	import { nodeGroups, sourceOf, nodeInUse, MANUAL, ORPHAN } from './subscription.js';
+	import { nodeGroups, sourceOf, MANUAL, ORPHAN } from './subscription.js';
 	import { LATENCY_BATCH, PING_CONCURRENCY, latencyTone, sortByLatency, fastestNode, failedNodeIds } from './latency.js';
 	import { latencyText, nodesText } from './labels.js';
-	import NodeForm from './NodeForm.svelte';
-	import ImportLinks from './ImportLinks.svelte';
-	import UrltestForm from './UrltestForm.svelte';
+	import LazyPanel from './LazyPanel.svelte';
+
+	const loadNodeForm = () => import('./NodeForm.svelte');
+	const loadImportLinks = () => import('./ImportLinks.svelte');
+	const loadUrltestForm = () => import('./UrltestForm.svelte');
+	const NODE_PAGE = 60;
 
 	/* 节点分区：默认 3 列紧凑节点卡片网格，支持切换表格视图；按名称/地址/协议检索、按来源筛选、
 	   测过延迟后自动按延迟排序并提供一键选用最快与清理失效节点；支持一键更新订阅、主节点自动选最快（URLTest）、
@@ -25,20 +28,34 @@
 
 	const isCustom = $derived(data.mode === 'custom');
 	const isUrltest = $derived(!isCustom && data.mainNode === URLTEST && data.enabled);
+	/* 预建 O(1) 集合与索引，避免大节点列表在排序与渲染期间产生 O(N^2) 线性扫描 */
+	const customUsedSet = $derived.by(() => {
+		const s = new Set();
+		for (const o of data.custom.outbounds) {
+			if (!o.enabled) continue;
+			if (o.node) s.add(o.node);
+			for (const id of o.urltest) s.add(id);
+		}
+		return s;
+	});
+	const urltestSet = $derived(new Set(data.urltestNodes));
+	const usedSet = $derived(new Set([...(data.used || []), data.mainNode, data.udpNode].filter(Boolean)));
 	/* 节点在当前配置里的角色（显示用）；在用的节点不能删 */
 	const useLabel = n => isCustom
-		? (data.custom.outbounds.some(o => o.enabled && (o.node === n.id || o.urltest.includes(n.id))) ? t('Used by routing') : '')
-		: isUrltest && data.urltestNodes.includes(n.id) ? t('Auto-select')
+		? (customUsedSet.has(n.id) ? t('Used by routing') : '')
+		: isUrltest && urltestSet.has(n.id) ? t('Auto-select')
 		: n.id === data.mainNode && data.enabled ? t('Main node')
 		: n.id === data.udpNode ? t('UDP node') : '';
 	const isDirectMain = n => !isCustom && n.id === data.mainNode && data.enabled;
 
 	/* --- 列表 --- */
-	let query = $state(''), sort = $state('default');
-	/* 从订阅分区切过来时清掉检索词 */
+	let query = $state(''), sort = $state('default'), limit = $state(NODE_PAGE);
+	/* 从订阅分区切过来时清掉检索词；筛选条件或视图变化时重置分页上限 */
 	$effect(() => { source; query = ''; });
+	$effect(() => { query; source; view; limit = NODE_PAGE; });
 	const groups = $derived(nodeGroups(data.subscriptions, data.nodes));
 	const hashes = $derived(new Set(groups.groups.map(g => g.hash)));
+	const groupTitleByHash = $derived(new Map(groups.groups.map(g => [g.hash, g.title])));
 	const rows = $derived.by(() => {
 		const q = query.trim().toLowerCase();
 		const list = data.nodes.filter(n => (source === 'all' || sourceOf(n, hashes) === source) && (!q || `${n.label} ${n.type} ${n.address}`.toLowerCase().includes(q)));
@@ -46,7 +63,9 @@
 		/* 测试进行中保持原顺序，避免卡片或行跳动 */
 		return sort === 'latency' && !testing ? sortByLatency(byUse, latency) : byUse;
 	});
-	const sourceName = n => { const src = sourceOf(n, hashes); return src === MANUAL ? t('Added manually') : src === ORPHAN ? t('Removed subscription') : groups.groups.find(g => g.hash === src)?.title; };
+	const visibleRows = $derived(rows.slice(0, limit));
+	const remaining = $derived(Math.max(0, rows.length - visibleRows.length));
+	const sourceName = n => { const src = sourceOf(n, hashes); return src === MANUAL ? t('Added manually') : src === ORPHAN ? t('Removed subscription') : groupTitleByHash.get(src); };
 	const addrText = n => n.address ? `${n.address}:${n.port}` : '-';
 	const cells = n => [{ text: n.label }, { text: n.type.toUpperCase(), nowrap: true }, { text: addrText(n), mono: true }, { text: '' }, { text: sourceName(n) }];
 	const rowAttrs = n => ({ 'data-node': n.id, 'data-clickable': '', onclick: e => { if (!e.target.closest('button, a, input')) openNode(n); } });
@@ -58,7 +77,7 @@
 	const fastest = $derived(testing ? null : fastestNode(rows, latency));
 	const reachableCount = $derived(rows.filter(n => typeof latency[n.id] === 'number').length);
 	const failedIds = $derived(testing ? [] : failedNodeIds(rows, latency));
-	const failedRemovable = $derived(failedIds.filter(id => !nodeInUse(data, id)));
+	const failedRemovable = $derived(failedIds.filter(id => !usedSet.has(id)));
 	const failedKept = $derived(failedIds.length - failedRemovable.length);
 	const showResultBar = $derived(tested && !testing && (!!fastest || failedIds.length > 0));
 
@@ -163,7 +182,7 @@
 	<Button size="compact" disabled={locked} onclick={() => cloneNode(n)} aria-label={t('Copy node %s', n.label)}>{t('Copy')}</Button>
 	<Button size="compact" disabled={locked} onclick={() => openNode(n)} aria-label={t('Edit node %s', n.label)}>{t('Edit')}</Button>
 	{#if isDirectMain(n)}<span class="hp-muted">{t('In use')}</span>
-	{:else if !nodeInUse(data, n.id)}<Button size="compact" disabled={locked} onclick={() => removing = n} aria-label={t('Delete node %s', n.label)}>{t('Delete')}</Button>{/if}
+	{:else if !usedSet.has(n.id)}<Button size="compact" disabled={locked} onclick={() => removing = n} aria-label={t('Delete node %s', n.label)}>{t('Delete')}</Button>{/if}
 {/snippet}
 
 <Dialog open={!!removing} tone="danger" busy={saving} title={t('Delete node %s?', removing?.label ?? '')} confirmLabel={t('Delete')} cancelLabel={t('Cancel')}
@@ -241,7 +260,7 @@
 		</div>
 	{/if}
 	{#if view === 'list'}
-		<Table headers={[t('Node'), t('Protocol'), t('Address'), t('Latency'), t('Source')]} rate={[3]} {rows} {cells} rowKey={n => n.id}
+		<Table headers={[t('Node'), t('Protocol'), t('Address'), t('Latency'), t('Source')]} rate={[3]} rows={visibleRows} {cells} rowKey={n => n.id}
 			{rowAttrs} cellContent={cell} {actions} actionsLabel={t('Actions')}
 			empty={data.nodes.length ? t('No matching nodes') : t('No nodes yet. Add a node, import share links or add a subscription.')} />
 	{:else if !rows.length}
@@ -249,7 +268,7 @@
 	{:else}
 		<div class="grid-body">
 			<ul class="node-grid" data-hp-nodes="cards">
-				{#each rows as n (n.id)}
+				{#each visibleRows as n (n.id)}
 					{@const use = useLabel(n)}
 					{@const l = latency[n.id]}
 					{@const addr = addrText(n)}
@@ -279,7 +298,7 @@
 							<div class="foot-ops">
 								<Button size="compact" variant="ghost" disabled={locked} onclick={() => cloneNode(n)} aria-label={t('Copy node %s', n.label)}>{t('Copy')}</Button>
 								<Button size="compact" variant="ghost" disabled={locked} onclick={() => openNode(n)} aria-label={t('Edit node %s', n.label)}>{t('Edit')}</Button>
-								{#if !use && !nodeInUse(data, n.id)}
+								{#if !use && !usedSet.has(n.id)}
 									<Button size="compact" variant="ghost" disabled={locked} onclick={() => removing = n} aria-label={t('Delete node %s', n.label)}>{t('Delete')}</Button>
 								{/if}
 							</div>
@@ -289,18 +308,24 @@
 			</ul>
 		</div>
 	{/if}
+	{#if remaining > 0}
+		<div class="more-bar">
+			<Button size="compact" onclick={() => limit += NODE_PAGE}>{t('Show more (%d remaining)', remaining)}</Button>
+			<Button size="compact" variant="ghost" onclick={() => limit = rows.length}>{t('Show all')}</Button>
+		</div>
+	{/if}
 </Card>
 
 <Drawer error={drawerError} open={!!editing} title={editing?.id ? t('Edit node %s', editing.label) : editing?.cloning ? t('Copy node %s', editing.label) : t('Add node')} onclose={closeNode}>
-	{#if editing}<NodeForm target={editing} features={data.features} {locked} {saving} onsubmit={saveNode} oncancel={closeNode} />{/if}
+	{#if editing}<LazyPanel load={loadNodeForm} props={{ target: editing, features: data.features, locked, saving, onsubmit: saveNode, oncancel: closeNode }} />{/if}
 </Drawer>
 
 <Drawer error={drawerError} open={importing} title={t('Import share links')} onclose={closeImport}>
-	{#if importing}<ImportLinks features={data.features} {locked} {saving} onsubmit={doImport} oncancel={closeImport} />{/if}
+	{#if importing}<LazyPanel load={loadImportLinks} props={{ features: data.features, locked, saving, onsubmit: doImport, oncancel: closeImport }} />{/if}
 </Drawer>
 
 <Drawer error={drawerError} open={urltesting} title={t('Auto-select fastest')} onclose={closeUrltest}>
-	{#if urltesting}<UrltestForm {data} {latency} {locked} {saving} onsubmit={saveUrltest} oncancel={closeUrltest} />{/if}
+	{#if urltesting}<LazyPanel load={loadUrltestForm} props={{ data, latency, locked, saving, onsubmit: saveUrltest, oncancel: closeUrltest }} />{/if}
 </Drawer>
 
 <style>
@@ -345,4 +370,8 @@
 	.latency[data-tone="fast"] { color: var(--status-success-text); }
 	.latency[data-tone="fair"] { color: var(--status-warning-text); }
 	.latency[data-tone="slow"], .latency[data-tone="failed"] { color: var(--status-danger-text); }
+	.more-bar {
+		display: flex; align-items: center; justify-content: center; gap: var(--sp-2);
+		padding: var(--sp-3) var(--sp-5); border-top: 1px solid var(--border-subtle);
+	}
 </style>

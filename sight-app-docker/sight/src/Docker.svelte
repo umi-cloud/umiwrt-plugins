@@ -6,14 +6,16 @@
 	import { isImageRef, normalizeImage, updateState, checkRefs, lastChecked } from './images.js';
 	import { rootProblem } from './storage.js';
 	import { stateTone, stateLabel, short, date } from './format.js';
-	import ContainerDetail from './ContainerDetail.svelte';
-	import CreateContainer from './CreateContainer.svelte';
-	import Compose from './Compose.svelte';
-	import Resources from './Resources.svelte';
-	import Settings from './Settings.svelte';
-	import Storage from './Storage.svelte';
 	import TaskProgress from './TaskProgress.svelte';
-	import ImageSearch from './ImageSearch.svelte';
+	import LazyPanel from './LazyPanel.svelte';
+
+	const loadContainerDetail = () => import('./ContainerDetail.svelte');
+	const loadCreateContainer = () => import('./CreateContainer.svelte');
+	const loadCompose = () => import('./Compose.svelte');
+	const loadResources = () => import('./Resources.svelte');
+	const loadSettings = () => import('./Settings.svelte');
+	const loadStorage = () => import('./Storage.svelte');
+	const loadImageSearch = () => import('./ImageSearch.svelte');
 
 	/* 按日常任务：看哪些容器在跑、各占多少 CPU 与内存、启停重启、打开网页、看日志、进终端；新建、编辑、删除容器；
 	   检查哪些容器有新版镜像并逐个或全部更新；Compose 项目；下载与清理镜像；网络与卷；存储空间与清理；镜像加速与数据目录在「设置」。
@@ -119,7 +121,12 @@
 	const volumeNames = $derived(Array.isArray(data?.volumes) ? data.volumes.filter(v => !v.anonymous).map(v => v.name) : []);
 	const userNetworks = $derived(Array.isArray(data?.networks) ? data.networks.filter(n => !n.builtin).map(n => ({ name: n.name, subnets: n.subnets })) : []);
 	const hostname = window.location.hostname;
-	svc.timezone().then(z => { if (alive) timezone = z; });
+	let tzRequested = false;
+	function ensureTimezone() {
+		if (tzRequested) return;
+		tzRequested = true;
+		svc.timezone().then(z => { if (alive) timezone = z; }).catch(() => { tzRequested = false; });
+	}
 
 	/* 有新版镜像的容器：Compose 项目里的按项目更新，不进「全部更新」 */
 	const updates = $derived(Object.fromEntries((data?.containers || []).map(c => [c.id, updateState(c, data.images, data.checks)])));
@@ -144,7 +151,8 @@
 		if (!locked && data?.reachable && statesChanged(r.states, data.containers)) load();
 	}
 	const usagePoller = createPoller(sampleUsage, 5000);
-	const watchUsage = $derived(!!data?.reachable && section === 'containers');
+	const hasRunning = $derived(!!data?.reachable && ((data.info?.running ?? 0) > 0 || (data.containers || []).some(c => c.state === 'running')));
+	const watchUsage = $derived(hasRunning && section === 'containers');
 	$effect(() => { if (watchUsage) { usagePoller.start(); return () => usagePoller.stop(); } });
 
 	/* 即时操作：执行后回读列表并重建详情 */
@@ -238,7 +246,7 @@
 
 	async function openDetail(c) { if (!await requestLeave() || !alive) return; detailError = ''; detailId = c.id; }
 	async function closeDetail() { if (!await requestLeave() || !alive) return; detailError = ''; detailId = null; }
-	async function openCreate(image = '') { if (locked || !await requestLeave() || !alive) return; notice = null; createFrom = image; creating = true; }
+	async function openCreate(image = '') { if (locked || !await requestLeave() || !alive) return; ensureTimezone(); notice = null; createFrom = image; creating = true; }
 	async function closeCreate() { if (!await requestLeave() || !alive) return; creating = false; }
 	async function created({ name, image, started, startError }) {
 		creating = false;
@@ -253,6 +261,7 @@
 
 	async function openEdit(c) {
 		if (locked || !await requestLeave() || !alive) return;
+		ensureTimezone();
 		const req = ++editVersion;
 		notice = null; editing = 'loading';
 		try {
@@ -370,7 +379,7 @@
 				{#snippet actions()}<Button variant="primary" disabled={locked} onclick={() => service(() => svc.startService())}>{busy === 'service' ? t('Starting…') : t('Start Docker')}</Button>{/snippet}
 			</StatusHero>
 		</Card>
-		<Settings {svc} {locked} onreload={load} />
+		<LazyPanel load={loadSettings} props={{ svc, locked, onreload: load }} />
 	</div>
 {:else if data}
 	<div class="stack">
@@ -429,7 +438,7 @@
 			</div>
 		</div>
 		<div id={`${tabsId}-panel-1`} role="tabpanel" aria-labelledby={`${tabsId}-tab-1`} hidden={section !== 'compose'}>
-			{#if section === 'compose'}<Compose {svc} compose={data.compose} {task} {output} {locked} onstart={composeStart} onreload={load} />{/if}
+			{#if section === 'compose'}<LazyPanel load={loadCompose} props={{ svc, compose: data.compose, task, output, locked, onstart: composeStart, onreload: load }} />{/if}
 		</div>
 		<div id={`${tabsId}-panel-2`} role="tabpanel" aria-labelledby={`${tabsId}-tab-2`} hidden={section !== 'images'}>
 			<Card flush>
@@ -444,33 +453,33 @@
 			</Card>
 		</div>
 		<div id={`${tabsId}-panel-3`} role="tabpanel" aria-labelledby={`${tabsId}-tab-3`} hidden={section !== 'resources'}>
-			{#if section === 'resources'}<Resources {svc} networks={data.networks} volumes={data.volumes} {locked} onreload={load} />{/if}
+			{#if section === 'resources'}<LazyPanel load={loadResources} props={{ svc, networks: data.networks, volumes: data.volumes, locked, onreload: load }} />{/if}
 		</div>
 		<div id={`${tabsId}-panel-4`} role="tabpanel" aria-labelledby={`${tabsId}-tab-4`} hidden={section !== 'storage'}>
-			{#if section === 'storage'}<Storage {svc} storage={data.storage} images={data.images} containers={data.containers} rawVolumes={data.rawVolumes} root={data.info.root} {locked} onreload={load} onlimitlogs={limitLogs} />{/if}
+			{#if section === 'storage'}<LazyPanel load={loadStorage} props={{ svc, storage: data.storage, images: data.images, containers: data.containers, rawVolumes: data.rawVolumes, root: data.info.root, locked, onreload: load, onlimitlogs: limitLogs }} />{/if}
 		</div>
 		<div id={`${tabsId}-panel-5`} role="tabpanel" aria-labelledby={`${tabsId}-tab-5`} hidden={section !== 'settings'}>
-			{#if section === 'settings'}<Settings {svc} root={data.info.root} mirrors={data.info.mirrors} rootStatus={data.rootStatus} hasData={!!(data.containers.length || data.volumes?.length)} {locked} onreload={load} onmigrate={migrateTo} />{/if}
+			{#if section === 'settings'}<LazyPanel load={loadSettings} props={{ svc, root: data.info.root, mirrors: data.info.mirrors, rootStatus: data.rootStatus, hasData: !!(data.containers.length || data.volumes?.length), locked, onreload: load, onmigrate: migrateTo }} />{/if}
 		</div>
 
 		<Drawer error={detailError} open={!!detail} title={detail?.name || ''} onclose={closeDetail}>
 			{#if detail}
 				{#key `${detail.id}:${detailVersion}`}
-					<ContainerDetail {svc} container={detail} memTotal={data.info.memory} usage={usage[detail.id] ?? null} {locked} updateAvailable={updates[detail.id] === 'available'} onrequest={kind => request(kind, detail)} onstart={() => act(detail, 'start', { inDetail: true })} onedit={() => openEdit(detail)} />
+					<LazyPanel load={loadContainerDetail} props={{ svc, container: detail, memTotal: data.info.memory, usage: usage[detail.id] ?? null, locked, updateAvailable: updates[detail.id] === 'available', onrequest: kind => request(kind, detail), onstart: () => act(detail, 'start', { inDetail: true }), onedit: () => openEdit(detail) }} />
 				{/key}
 			{/if}
 		</Drawer>
 
 		<Drawer open={creating} title={t('New container')} onclose={closeCreate}>
 			{#if creating}
-				<CreateContainer {svc} images={data.images} image={createFrom} names={data.containers.map(c => c.name)} networks={userNetworks} volumes={volumeNames} cpus={data.info.cpus} dataRoot={data.info.root} {timezone} pullTask={task?.kind === 'pull' ? task : null} {pull} oncancel={closeCreate} oncreated={created} />
+				<LazyPanel load={loadCreateContainer} props={{ svc, images: data.images, image: createFrom, names: data.containers.map(c => c.name), networks: userNetworks, volumes: volumeNames, cpus: data.info.cpus, dataRoot: data.info.root, timezone, pullTask: task?.kind === 'pull' ? task : null, pull, oncancel: closeCreate, oncreated: created }} />
 			{/if}
 		</Drawer>
 
 		<Drawer open={!!editing} title={editing?.name ? t('Edit %s', editing.name) : t('Edit container')} onclose={closeEdit}>
 			{#if editing === 'loading'}<Feedback tone="loading" message={t('Loading…')} />
 			{:else if editing}
-				<CreateContainer {svc} images={data.images} names={data.containers.map(c => c.name)} networks={userNetworks} volumes={volumeNames} cpus={data.info.cpus} dataRoot={data.info.root} {timezone} edit={editing} onedit={saveEdit} oncancel={closeEdit} />
+				<LazyPanel load={loadCreateContainer} props={{ svc, images: data.images, names: data.containers.map(c => c.name), networks: userNetworks, volumes: volumeNames, cpus: data.info.cpus, dataRoot: data.info.root, timezone, edit: editing, onedit: saveEdit, oncancel: closeEdit }} />
 			{/if}
 		</Drawer>
 
@@ -479,7 +488,7 @@
 				{@const pullErr = pullErrors.find(e => e.field === 'pull-image')?.text || ''}
 				<form class="form" onsubmit={submitPull} aria-label={t('Download image')} data-pull-form>
 					<ErrorSummary errors={pullErrors} bind:this={pullSummary} />
-					<ImageSearch {svc} selected={normalizeImage(pullRef)} onpick={ref => { pullRef = ref; pullErrors = []; }} />
+					<LazyPanel load={loadImageSearch} props={{ svc, selected: normalizeImage(pullRef), onpick: ref => { pullRef = ref; pullErrors = []; } }} />
 					<Field id="pull-image" label={t('Image')} error={pullErr} help={t('From Docker Hub unless a registry is given, for example ghcr.io/owner/app:tag. Without a tag, latest is used.')}>
 						<Input id="pull-image" name="pullImage" bind:value={pullRef} disabled={locked} placeholder="nginx:latest" spellcheck="false" autocomplete="off" aria-invalid={!!pullErr} aria-describedby={pullErr ? 'pull-image-help pull-image-error' : 'pull-image-help'} />
 					</Field>

@@ -12,7 +12,7 @@
 
 'use strict';
 
-import { access, glob, lsdir, lstat, mkdir, popen, readfile, rename, rmdir, unlink, writefile } from 'fs';
+import { access, glob, lsdir, lstat, mkdir, popen, readfile, rename, rmdir, stat, unlink, writefile } from 'fs';
 import * as socket from 'socket';
 import { connect } from 'ubus';
 import { cursor } from 'uci';
@@ -81,16 +81,67 @@ function detect_singbox_arch() {
 
 const SINGBOX_ARCH = detect_singbox_arch();
 
-function read_bin_version(path) {
-	if (!access(path, 'x')) return '';
-	let ver = '';
-	each_line(`${shellquote(path)} version 2>/dev/null`, (raw) => {
-		if (ver) return;
-		const m = match(trim(raw), /^sing-box version (.*)$/);
-		if (m) ver = m[1];
-	});
-	return ver;
+/* 按文件 (inode, mtime, size) 缓存 sing-box / dnsmasq 版本探测，避免单线程 rpcd 反复冷启 Go 二进制（~420 ms） */
+const BIN_VER_CACHE = {};
+function file_sig(path) {
+	const st = stat(path);
+	return st ? `${st.inode}:${st.mtime}:${st.size}` : '';
 }
+
+function read_bin_info(path) {
+	if (!access(path, 'x')) return { version: '', tags: [] };
+	const sig = file_sig(path);
+	const cached = BIN_VER_CACHE[path];
+	if (cached && cached.sig == sig)
+		return cached.info;
+	let ver = '';
+	const tags = [];
+	each_line(`${shellquote(path)} version 2>/dev/null`, (raw) => {
+		const line = trim(raw);
+		const mv = match(line, /^sing-box version (.*)$/);
+		if (mv && !ver) ver = mv[1];
+		const mt = match(line, /^Tags: (.*)$/);
+		if (mt) {
+			for (let tag in split(mt[1], ','))
+				if (length(tag)) push(tags, tag);
+		}
+	});
+	const info = { version: ver, tags };
+	BIN_VER_CACHE[path] = { sig, info };
+	return info;
+}
+
+function read_bin_version(path) {
+	return read_bin_info(path).version;
+}
+
+let DNSMASQ_NFTSET_CACHE = { sig: '', value: false };
+function has_dnsmasq_nftset() {
+	const sig = file_sig('/usr/sbin/dnsmasq');
+	if (!sig) return false;
+	if (DNSMASQ_NFTSET_CACHE.sig == sig)
+		return DNSMASQ_NFTSET_CACHE.value;
+	let ok = false;
+	each_line('/usr/sbin/dnsmasq --version 2>/dev/null', (line) => {
+		if (match(line, /\bnftset\b/) && !match(line, /\bno-nftset\b/))
+			ok = true;
+	});
+	DNSMASQ_NFTSET_CACHE = { sig, value: ok };
+	return ok;
+}
+
+let UBUS_CONN = null;
+function ubus_call(obj, method, args) {
+	if (!UBUS_CONN) UBUS_CONN = connect();
+	let res = UBUS_CONN?.call(obj, method, args);
+	if (res == null) {
+		UBUS_CONN?.disconnect();
+		UBUS_CONN = connect();
+		res = UBUS_CONN?.call(obj, method, args);
+	}
+	return res;
+}
+let CACHED_SB_PID = { parent: 0, pid: 0 };
 
 /* 先写临时文件再改名，读取方不会看到写了一半的内容 */
 function write_json(path, value) {
@@ -274,28 +325,17 @@ const methods = {
 	singbox_get_features: {
 		call: function() {
 			const features = {};
-			each_line('/usr/bin/sing-box version', (raw) => {
-				const line = trim(raw);
-				const version = match(line, /^sing-box version (.*)/);
-				if (version)
-					features.version = version[1];
-
-				const tags = match(line, /^Tags: (.*)/);
-				if (tags)
-					for (let tag in split(tags[1], ','))
-						features[tag] = true;
-			});
+			const info = read_bin_info('/usr/bin/sing-box');
+			if (info.version)
+				features.version = info.version;
+			for (let tag in info.tags)
+				features[tag] = true;
 
 			features.hp_has_ip_full = !!access('/usr/libexec/ip-full');
 			features.hp_has_tcp_brutal = has_kernel_module('brutal.ko');
 			features.hp_has_tproxy = !!(has_kernel_module('nft_tproxy.ko') || access('/etc/modules.d/nft-tproxy'));
 			features.hp_has_tun = !!(has_kernel_module('tun.ko') || access('/etc/modules.d/30-tun'));
-			let has_nftset = false;
-			each_line('/usr/sbin/dnsmasq --version 2>/dev/null', (line) => {
-				if (match(line, /\bnftset\b/) && !match(line, /\bno-nftset\b/))
-					has_nftset = true;
-			});
-			features.hp_has_dnsmasq_nftset = has_nftset;
+			features.hp_has_dnsmasq_nftset = has_dnsmasq_nftset();
 
 			return features;
 		}
@@ -384,22 +424,35 @@ const methods = {
 	 */
 	client_status: {
 		call: function() {
-			const ubus = connect();
-			const inst = ubus?.call('service', 'list', { name: 'homeproxy' })?.homeproxy?.instances?.['sing-box-c'];
-			ubus?.disconnect();
+			const inst = ubus_call('service', 'list', { name: 'homeproxy' })?.homeproxy?.instances?.['sing-box-c'];
 			if (!inst?.running || !inst.pid)
 				return { running: false };
 
 			const is_singbox = (p) => trim(readfile(`/proc/${p}/comm`) || '') === 'sing-box';
 			let pid = is_singbox(inst.pid) ? inst.pid : null;
-			if (!pid)
+			if (!pid && CACHED_SB_PID.parent == inst.pid && CACHED_SB_PID.pid) {
+				if (stat_fields(CACHED_SB_PID.pid)?.[1] == `${inst.pid}` && is_singbox(CACHED_SB_PID.pid))
+					pid = CACHED_SB_PID.pid;
+			}
+			if (!pid) {
+				const children = trim(readfile(`/proc/${inst.pid}/task/${inst.pid}/children`) || '');
+				for (let p in split(children, ' ')) {
+					if (match(p, /^\d+$/) && is_singbox(p)) {
+						pid = int(p);
+						break;
+					}
+				}
+			}
+			if (!pid) {
 				for (let p in lsdir('/proc') || [])
 					if (match(p, /^\d+$/) && stat_fields(p)?.[1] == `${inst.pid}` && is_singbox(p)) {
 						pid = int(p);
 						break;
 					}
+			}
 			if (!pid)
 				return { running: true, uptime: null, memory: null };
+			CACHED_SB_PID = { parent: inst.pid, pid };
 
 			const start = stat_fields(pid)?.[19];
 			const boot = +split(readfile('/proc/uptime') || '', ' ')[0];

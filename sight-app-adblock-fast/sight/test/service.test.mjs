@@ -124,3 +124,25 @@ test('自动更新：读写与 LuCI 同格式的 crontab 行，其它任务原�
 	assert.equal(buildSchedule(base + '# 0 4 * * * /etc/init.d/adblock-fast dl # adblock-fast-auto-disabled\n', { mode: 'off' }), base);
 	assert.equal(readSchedule('0 */6 * * * /etc/init.d/adblock-fast dl # adblock-fast-auto\n').mode, 'other');
 });
+
+test('批量加载与轻量状态轮询：load 合并 3 路调用，loadStatus 仅回读运行状态', async () => {
+	const batches = [];
+	const client = {
+		call: async () => { throw new Error('unexpected single call'); },
+		batch: async calls => {
+			batches.push(calls);
+			return calls.map(([o, m]) => {
+				if (o === 'uci' && m === 'get') return { ok: true, value: { values: CFG } };
+				if (o === 'service' && m === 'list') return { ok: true, value: { 'adblock-fast': { data: { status: 'statusSuccess', entries: '42' } } } };
+				if (o === 'sight.adblock-fast' && m === 'status') return { ok: true, value: { paused: false, mem_available: 1000 } };
+				return { ok: true, value: {} };
+			});
+		},
+	};
+	const svc = createAdblock(client, { _client: client });
+	const full = await svc.load();
+	assert.equal(full.status.entries, 42);
+	const st = await svc.loadStatus();
+	assert.equal(st.state, 'running');
+	assert.deepEqual(batches.map(b => b.length), [3, 2]);
+});

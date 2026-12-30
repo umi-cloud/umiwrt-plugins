@@ -93,14 +93,31 @@ function read_http_headers(response_headers, response) {
 	return response_headers;
 };
 
+let DOCKER_CFG_CACHE = { sig: '', api_ver: '', sock_dest: null };
+function docker_cfg_sig() {
+	const st = fs.stat('/etc/config/dockerd');
+	return st ? `${st.inode}:${st.mtime}:${st.size}` : '';
+}
+
 function get_api_ver() {
+	const sig = docker_cfg_sig();
+	if (DOCKER_CFG_CACHE.sock_dest && DOCKER_CFG_CACHE.sig == sig)
+		return DOCKER_CFG_CACHE.api_ver;
 
 	const ctx = cursor();
 	const version = ctx.get('dockerd', 'globals', 'api_version') || '';
 	const version_str = match(version, /^v[0-9]+(\.[0-9]+)?$/) ? `/${version}` : '';
 	ctx.unload();
 
+	DOCKER_CFG_CACHE = { sig, api_ver: version_str, sock_dest: ds.get_socket_dest_compat() };
 	return version_str;
+};
+
+function get_sock_dest() {
+	const sig = docker_cfg_sig();
+	if (!DOCKER_CFG_CACHE.sock_dest || DOCKER_CFG_CACHE.sig != sig)
+		get_api_ver();
+	return DOCKER_CFG_CACHE.sock_dest;
 };
 
 function coerce_values_to_string(obj) {
@@ -141,7 +158,7 @@ function call_docker(method, path, options) {
 	*/
 
 
-	const sock_dest = ds.get_socket_dest_compat();
+	const sock_dest = get_sock_dest();
 	const sock = socket.create(sock_dest.family, socket.SOCK_STREAM);
 
 	if (caller != 'rpcd')
@@ -498,19 +515,112 @@ function container_logs(request) {
 	return { code: 200, body: { text: text } };
 }
 
-/* 运行中容器的资源采样（一次性 stats），只留页面计算 CPU 与内存所需的字段，一次往返取全部；
+/* 解码一次性读取完整的 chunked 响应体（ucode index 仅支持 2 参，用残余子串切片步进） */
+function decode_chunked_raw(raw) {
+	let rest = raw, out = '';
+	while (length(rest)) {
+		const nl = index(rest, '\r\n');
+		if (nl < 0) break;
+		const sz = hex(trim(split(substr(rest, 0, nl), ';')[0]));
+		rest = substr(rest, nl + 2);
+		if (!sz || sz <= 0) break;
+		out += substr(rest, 0, sz);
+		rest = substr(rest, sz + 2);
+	}
+	return out;
+}
+
+/* 批量并发 GET 请求（单批最多 8 个非阻塞 socket + socket.poll），用于消除 container_usage / logs_usage 的 N+1 串行阻塞 */
+function call_docker_batch(items, timeout_ms) {
+	const results = {};
+	if (!length(items)) return results;
+	const sock_dest = get_sock_dest();
+	const api_ver = get_api_ver();
+	if (!sock_dest) return results;
+	const batch_size = 8;
+	const deadline_span = timeout_ms || 5000;
+	const now_ms = () => { const c = clock(true); return c[0] * 1000 + c[1] / 1000000; };
+
+	for (let base = 0; base < length(items); base += batch_size) {
+		const slice_items = slice(items, base, base + batch_size);
+		const pending = [];
+		for (let it in slice_items) {
+			const sock = socket.create(sock_dest.family, socket.SOCK_STREAM | socket.SOCK_NONBLOCK);
+			if (!sock) continue;
+			const ok = sock.connect(sock_dest);
+			const err = ok ? '' : socket.strerror(socket.error(true));
+			if (!ok && err != 'Operation in progress') {
+				sock.close();
+				continue;
+			}
+			const req = `GET ${api_ver}${it.url} ${PROTOCOL}\r\nHost: luci-host\r\nUser-Agent: luci-app-dockerman-rpc-ucode/${CLIENT_VER}\r\nConnection: close\r\n\r\n`;
+			push(pending, { key: it.key, sock, req, sent: 0, buf: '', done: false });
+		}
+
+		const deadline = now_ms() + deadline_span;
+		while (length(pending) && now_ms() < deadline) {
+			const wait = max(1, int(deadline - now_ms()));
+			const polls = map(pending, p => [p.sock, p.sent < length(p.req) ? socket.POLLOUT : socket.POLLIN]);
+			const ready = socket.poll(wait, ...polls);
+			if (!ready || !length(ready)) break;
+			for (let r in ready) {
+				for (let p in pending) {
+					if (p.sock !== r[0] || p.done) continue;
+					if (p.sent < length(p.req) && (r[1] & socket.POLLOUT)) {
+						const n = p.sock.send(substr(p.req, p.sent));
+						if (n > 0) p.sent += n;
+						else p.done = true;
+					} else if (r[1] & (socket.POLLIN | socket.POLLHUP | socket.POLLERR)) {
+						const chunk = p.sock.recv(BLOCKSIZE);
+						if (!chunk || !length(chunk)) {
+							p.done = true;
+						} else {
+							p.buf += chunk;
+							if (length(p.buf) >= MAX_BODY) p.done = true;
+						}
+					}
+				}
+			}
+			for (let i = length(pending) - 1; i >= 0; i--) {
+				if (pending[i].done) {
+					const p = pending[i];
+					p.sock.close();
+					splice(pending, i, 1);
+					let sep = index(p.buf, '\r\n\r\n'), sep_len = 4;
+					if (sep < 0) { sep = index(p.buf, '\n\n'); sep_len = 2; }
+					if (sep < 0) continue;
+					const hdrs = read_http_headers({}, substr(p.buf, 0, sep));
+					const code = int(hdrs.status?.code || 500);
+					let body_raw = substr(p.buf, sep + sep_len);
+					if (hdrs['transfer-encoding'] == 'chunked')
+						body_raw = decode_chunked_raw(body_raw);
+					let body = null;
+					try { body = json(body_raw); } catch { body = null; }
+					results[p.key] = { code, body };
+				}
+			}
+		}
+		for (let p in pending) p.sock.close();
+	}
+	return results;
+}
+
+/* 运行中容器的资源采样（一次性 stats），批量非阻塞并发拉取避免串行阻塞单线程 rpcd；
    states 为全部容器的状态，页面据此发现容器增减与启停 */
 function container_usage() {
 	const r = call_docker('GET', '/containers/json', { query: { all: true } });
 	if (r.code >= 300) return { code: r.code, body: r.body };
-	const states = {}, samples = {};
+	const states = {}, samples = {}, batch = [];
 	for (let c in (type(r.body) == 'array' ? r.body : [])) {
 		states[c.Id] = c.State;
-		if (c.State != 'running') continue;
-		const s = call_docker('GET', `/containers/${c.Id}/stats`, { query: { stream: false, 'one-shot': true } });
-		if (s.code >= 300 || type(s.body) != 'object') continue;
+		if (c.State == 'running')
+			push(batch, { key: c.Id, url: `/containers/${c.Id}/stats?stream=false&one-shot=true` });
+	}
+	const fetched = call_docker_batch(batch, 6000);
+	for (let id, s in fetched) {
+		if (!s || s.code >= 300 || type(s.body) != 'object') continue;
 		const cpu = s.body.cpu_stats || {}, mem = s.body.memory_stats || {};
-		samples[c.Id] = {
+		samples[id] = {
 			cpu_stats: { cpu_usage: { total_usage: cpu.cpu_usage?.total_usage }, system_cpu_usage: cpu.system_cpu_usage,
 				online_cpus: cpu.online_cpus || length(cpu.cpu_usage?.percpu_usage || []) || null },
 			memory_stats: { usage: mem.usage, limit: mem.limit, stats: { inactive_file: mem.stats?.inactive_file ?? mem.stats?.total_inactive_file } },
@@ -660,12 +770,17 @@ function update_start(request) {
 	return start_task({ kind: 'update', mode: mode, items: list, steps: map(list, (x) => x.name) });
 }
 
-/* 数据目录实际所在的文件系统：取 /proc/mounts 里最长的前缀挂载（dockerd 会把数据目录绑定挂载到自身，fstype 即底层文件系统）。
-   shadowed：数据目录的上级在 Docker 启动后又挂上了别的盘（挂载记录在后），Docker 仍在用被盖住的旧位置，需重启 */
-function root_status() {
-	const r = call_docker('GET', '/info');
-	if (r.code >= 300) return { error: r.body?.message || 'failed' };
-	const root = rtrim(r.body.DockerRootDir || '', '/') || '/';
+/* 数据目录实际所在的文件系统：支持复用调用方已取得的 root/driver，避免与 info 重复调用两次 dockerd GET /info */
+function root_status(request) {
+	let raw_root = type(request?.args?.root) == 'string' ? request.args.root : '';
+	let driver = type(request?.args?.driver) == 'string' ? request.args.driver : '';
+	if (!raw_root) {
+		const r = call_docker('GET', '/info');
+		if (r.code >= 300) return { error: r.body?.message || 'failed' };
+		raw_root = r.body.DockerRootDir || '';
+		driver = r.body.Driver || '';
+	}
+	const root = rtrim(raw_root, '/') || '/';
 	const under = (mp) => mp == '/' || root == mp || index(root + '/', mp + '/') == 0;
 	let best = null, best_at = -1, shadowed = false, n = 0;
 	const entries = [];
@@ -678,17 +793,20 @@ function root_status() {
 	}
 	for (let e in entries) if (!best || length(e.mount) >= length(best.mount)) { best = e; best_at = e.at; }
 	for (let e in entries) if (e.at > best_at && length(e.mount) < length(best.mount)) shadowed = true;
-	return { root: root, driver: r.body.Driver || '', fstype: best?.fstype || '', mount: best?.mount || '', shadowed: shadowed };
+	return { root: root, driver: driver, fstype: best?.fstype || '', mount: best?.mount || '', shadowed: shadowed };
 }
 
-/* 各容器的日志配置与日志文件大小（json-file / local 驱动的文件在设备上） */
+/* 各容器的日志配置与日志文件大小（批量并发 inspect 容器，避免 N+1 串行阻塞 rpcd） */
 function logs_usage() {
 	const r = call_docker('GET', '/containers/json', { query: { all: true } });
 	if (r.code >= 300) return { error: r.body?.message || 'failed' };
+	const list = type(r.body) == 'array' ? r.body : [];
+	const batch = map(list, c => ({ key: c.Id, url: `/containers/${c.Id}/json` }));
+	const fetched = call_docker_batch(batch, 6000);
 	const out = [];
-	for (let c in (type(r.body) == 'array' ? r.body : [])) {
-		const i = call_docker('GET', `/containers/${c.Id}/json`);
-		if (i.code >= 300) continue;
+	for (let c in list) {
+		const i = fetched[c.Id];
+		if (!i || i.code >= 300 || type(i.body) != 'object') continue;
 		const path = i.body.LogPath;
 		const st = type(path) == 'string' && length(path) ? fs.stat(path) : null;
 		let size = st?.size ?? null;
@@ -1081,7 +1199,7 @@ const sight_methods = {
 	search:          { args: { term: '' }, call: image_search },
 	update_start:    { args: { items: [], mode: '' }, call: update_start },
 	logs_usage:      { args: {}, call: logs_usage },
-	root_status:     { args: {}, call: root_status },
+	root_status:     { args: { root: '', driver: '' }, call: root_status },
 	migrate_start:   { args: { old_root: '', networks: [], volumes: [], containers: [], projects: [] }, call: migrate_start },
 	compose_list:    { args: {}, call: compose_list },
 	compose_read:    { args: { name: '' }, call: compose_read },

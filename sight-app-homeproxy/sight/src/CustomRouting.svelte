@@ -4,8 +4,10 @@
 	import { problems as findProblems, referrers, missingDeps, find, moved, planOrder, conditions, settingsForm, validateSettings, BLOCK_TARGET, KEEP_TARGET, DIRECT, BLOCK, BUILTIN_DNS, STRATEGIES } from './routing.js';
 	import { outboundName, dnsName, strategyName, listText, nodesText } from './labels.js';
 	import { createDraft, onDiscard, showErrors } from './draft.svelte.js';
-	import RuleForm from './RuleForm.svelte';
-	import RoutingItemForm from './RoutingItemForm.svelte';
+	import LazyPanel from './LazyPanel.svelte';
+
+	const loadRuleForm = () => import('./RuleForm.svelte');
+	const loadRoutingItemForm = () => import('./RoutingItemForm.svelte');
 
 	/* 自定义分流：默认去向与 DNS、分流规则（有序）、出站、规则集、DNS 服务器与 DNS 规则（有序）。
 	   增改在抽屉里进行；启停即时写入；排序先在列表里调好，再一次保存。 */
@@ -113,7 +115,8 @@
 		return raw.invert === '1' ? t('Not %s', text) : text;
 	}
 	const targetText = (item, dns) => item.target === BLOCK_TARGET ? t('Block traffic') : item.target === KEEP_TARGET ? t('Other action (%s)', item.raw.action) : dns ? dnsLabelOf(item.target) : outName(item.target);
-	const nodeName = id => data.nodes.find(n => n.id === id)?.label || id;
+	const nodeLabelById = $derived(new Map(data.nodes.map(n => [n.id, n.label])));
+	const nodeName = id => nodeLabelById.get(id) || id;
 	const outboundVia = o => o.node === URLTEST ? t('Fastest of %s', nodesText(o.urltest.length)) : nodeName(o.node);
 	const clickable = (kind, item) => ({ 'data-clickable': '', [`data-hp-${kind}`]: item.id, onclick: e => { if (!e.target.closest('button, a, input')) open(kind, item); } });
 </script>
@@ -219,74 +222,82 @@
 	{#if listError}<Feedback tone="error" message={listError} />{/if}
 
 	<div {...panel.rules}>
-		<p class="hp-note lead">{t('Checked from top to bottom; the first match wins.')}</p>
-		<Card flush>
-			<Toolbar label={t('Rule tools')}>
-				{#snippet actions()}
-					{@render orderTools('rule')}
-					<Button variant="primary" size="compact" disabled={locked || orderDirty} onclick={() => open('rule')}>{t('Add rule')}</Button>
-				{/snippet}
-			</Toolbar>
-			<Table headers={['#', t('Name'), t('Match'), t('Send to'), t('On')]} rate={[0]} rows={ruleRows} rowKey={r => r.id} rowAttrs={r => clickable('rule', r)}
-				cells={r => [{ text: '' }, { text: r.label }, { text: matchText(r.raw, false) }, { text: targetText(r, false), nowrap: true }, { text: '' }]}
-				cellContent={ruleCell} actions={ruleActions} actionsLabel={t('Actions')} empty={t('No rules yet. Everything follows the default outbound.')} />
-		</Card>
+		{#if view === 'rules'}
+			<p class="hp-note lead">{t('Checked from top to bottom; the first match wins.')}</p>
+			<Card flush>
+				<Toolbar label={t('Rule tools')}>
+					{#snippet actions()}
+						{@render orderTools('rule')}
+						<Button variant="primary" size="compact" disabled={locked || orderDirty} onclick={() => open('rule')}>{t('Add rule')}</Button>
+					{/snippet}
+				</Toolbar>
+				<Table headers={['#', t('Name'), t('Match'), t('Send to'), t('On')]} rate={[0]} rows={ruleRows} rowKey={r => r.id} rowAttrs={r => clickable('rule', r)}
+					cells={r => [{ text: '' }, { text: r.label }, { text: matchText(r.raw, false) }, { text: targetText(r, false), nowrap: true }, { text: '' }]}
+					cellContent={ruleCell} actions={ruleActions} actionsLabel={t('Actions')} empty={t('No rules yet. Everything follows the default outbound.')} />
+			</Card>
+		{/if}
 	</div>
 
 	<div {...panel.outbounds}>
-		<p class="hp-note lead">{t('Nodes that rules can send traffic to.')}</p>
-		<Card flush>
-			<Toolbar label={t('Outbound tools')}>
-				{#snippet actions()}<Button variant="primary" size="compact" disabled={locked || orderDirty || !data.nodes.length} onclick={() => open('outbound')}>{t('Add outbound')}</Button>{/snippet}
-			</Toolbar>
-			<Table headers={[t('Name'), t('Node'), t('Connect through'), t('On')]} rows={c.outbounds} rowKey={o => o.id} rowAttrs={o => clickable('outbound', o)}
-				cells={o => [{ text: o.label }, { text: outboundVia(o) }, { text: o.node === URLTEST ? '-' : o.detour ? outName(o.detour) : t('Directly') }, { text: '' }]}
-				cellContent={outboundCell} actions={outboundActions} actionsLabel={t('Actions')} empty={t('No outbounds yet. Add one to send traffic through a node.')} />
-		</Card>
+		{#if view === 'outbounds'}
+			<p class="hp-note lead">{t('Nodes that rules can send traffic to.')}</p>
+			<Card flush>
+				<Toolbar label={t('Outbound tools')}>
+					{#snippet actions()}<Button variant="primary" size="compact" disabled={locked || orderDirty || !data.nodes.length} onclick={() => open('outbound')}>{t('Add outbound')}</Button>{/snippet}
+				</Toolbar>
+				<Table headers={[t('Name'), t('Node'), t('Connect through'), t('On')]} rows={c.outbounds} rowKey={o => o.id} rowAttrs={o => clickable('outbound', o)}
+					cells={o => [{ text: o.label }, { text: outboundVia(o) }, { text: o.node === URLTEST ? '-' : o.detour ? outName(o.detour) : t('Directly') }, { text: '' }]}
+					cellContent={outboundCell} actions={outboundActions} actionsLabel={t('Actions')} empty={t('No outbounds yet. Add one to send traffic through a node.')} />
+			</Card>
+		{/if}
 	</div>
 
 	<div {...panel.rulesets}>
-		<p class="hp-note lead">{t('Lists of domains or addresses that rules can match.')}</p>
-		<Card flush>
-			<Toolbar label={t('Rule set tools')}>
-				{#snippet actions()}<Button variant="primary" size="compact" disabled={locked || orderDirty} onclick={() => open('ruleset')}>{t('Add rule set')}</Button>{/snippet}
-			</Toolbar>
-			<Table headers={[t('Name'), t('Source'), t('Address'), t('On')]} rows={c.rulesets} rowKey={r => r.id} rowAttrs={r => clickable('ruleset', r)}
-				cells={r => [{ text: r.label }, { text: r.type === 'local' ? t('File on the router') : t('Download'), nowrap: true }, { text: r.source || '-' }, { text: '' }]}
-				cellContent={rulesetCell} actions={rulesetActions} actionsLabel={t('Actions')} empty={t('No rule sets yet.')} />
-		</Card>
+		{#if view === 'rulesets'}
+			<p class="hp-note lead">{t('Lists of domains or addresses that rules can match.')}</p>
+			<Card flush>
+				<Toolbar label={t('Rule set tools')}>
+					{#snippet actions()}<Button variant="primary" size="compact" disabled={locked || orderDirty} onclick={() => open('ruleset')}>{t('Add rule set')}</Button>{/snippet}
+				</Toolbar>
+				<Table headers={[t('Name'), t('Source'), t('Address'), t('On')]} rows={c.rulesets} rowKey={r => r.id} rowAttrs={r => clickable('ruleset', r)}
+					cells={r => [{ text: r.label }, { text: r.type === 'local' ? t('File on the router') : t('Download'), nowrap: true }, { text: r.source || '-' }, { text: '' }]}
+					cellContent={rulesetCell} actions={rulesetActions} actionsLabel={t('Actions')} empty={t('No rule sets yet.')} />
+			</Card>
+		{/if}
 	</div>
 
 	<div {...panel.dns}>
-		<div class="hp-stack">
-			<Card title={t('DNS servers')} flush>
-				<Toolbar label={t('DNS server tools')}>
-					{#snippet actions()}<Button variant="primary" size="compact" disabled={locked || orderDirty} onclick={() => open('dns')}>{t('Add DNS server')}</Button>{/snippet}
-				</Toolbar>
-				<Table headers={[t('Name'), t('Address'), t('Query through'), t('On')]} rows={c.dnsServers} rowKey={d => d.id} rowAttrs={d => clickable('dns', d)}
-					cells={d => [{ text: d.label }, { text: d.address || '-' }, { text: outName(d.outbound || DIRECT) }, { text: '' }]}
-					cellContent={dnsCell} actions={dnsActions} actionsLabel={t('Actions')} empty={t('No DNS servers yet. The uplink DNS is used.')} />
-			</Card>
-			<Card title={t('DNS rules')} flush>
-				<Toolbar label={t('DNS rule tools')} count={t('Checked from top to bottom; the first match wins.')} live={false}>
-					{#snippet actions()}
-						{@render orderTools('dnsRule')}
-						<Button variant="primary" size="compact" disabled={locked || orderDirty} onclick={() => open('dnsRule')}>{t('Add DNS rule')}</Button>
-					{/snippet}
-				</Toolbar>
-				<Table headers={['#', t('Name'), t('Match'), t('Resolve with'), t('On')]} rate={[0]} rows={dnsRuleRows} rowKey={r => r.id} rowAttrs={r => clickable('dnsRule', r)}
-					cells={r => [{ text: '' }, { text: r.label }, { text: matchText(r.raw, true) }, { text: targetText(r, true), nowrap: true }, { text: '' }]}
-					cellContent={dnsRuleCell} actions={dnsRuleActions} actionsLabel={t('Actions')} empty={t('No DNS rules yet. All queries go to the default DNS server.')} />
-			</Card>
-		</div>
+		{#if view === 'dns'}
+			<div class="hp-stack">
+				<Card title={t('DNS servers')} flush>
+					<Toolbar label={t('DNS server tools')}>
+						{#snippet actions()}<Button variant="primary" size="compact" disabled={locked || orderDirty} onclick={() => open('dns')}>{t('Add DNS server')}</Button>{/snippet}
+					</Toolbar>
+					<Table headers={[t('Name'), t('Address'), t('Query through'), t('On')]} rows={c.dnsServers} rowKey={d => d.id} rowAttrs={d => clickable('dns', d)}
+						cells={d => [{ text: d.label }, { text: d.address || '-' }, { text: outName(d.outbound || DIRECT) }, { text: '' }]}
+						cellContent={dnsCell} actions={dnsActions} actionsLabel={t('Actions')} empty={t('No DNS servers yet. The uplink DNS is used.')} />
+				</Card>
+				<Card title={t('DNS rules')} flush>
+					<Toolbar label={t('DNS rule tools')} count={t('Checked from top to bottom; the first match wins.')} live={false}>
+						{#snippet actions()}
+							{@render orderTools('dnsRule')}
+							<Button variant="primary" size="compact" disabled={locked || orderDirty} onclick={() => open('dnsRule')}>{t('Add DNS rule')}</Button>
+						{/snippet}
+					</Toolbar>
+					<Table headers={['#', t('Name'), t('Match'), t('Resolve with'), t('On')]} rate={[0]} rows={dnsRuleRows} rowKey={r => r.id} rowAttrs={r => clickable('dnsRule', r)}
+						cells={r => [{ text: '' }, { text: r.label }, { text: matchText(r.raw, true) }, { text: targetText(r, true), nowrap: true }, { text: '' }]}
+						cellContent={dnsRuleCell} actions={dnsRuleActions} actionsLabel={t('Actions')} empty={t('No DNS rules yet. All queries go to the default DNS server.')} />
+				</Card>
+			</div>
+		{/if}
 	</div>
 
 	<Drawer open={!!editingItem} title={drawerTitle} {error} onclose={close}>
 		{#if editingItem}
 			{#if editingItem.kind === 'rule' || editingItem.kind === 'dnsRule'}
-				<RuleForm dns={editingItem.kind === 'dnsRule'} raw={editingItem.raw} custom={c} {locked} {saving} onsubmit={saveItem} oncancel={close} />
+				<LazyPanel load={loadRuleForm} props={{ dns: editingItem.kind === 'dnsRule', raw: editingItem.raw, custom: c, locked, saving, onsubmit: saveItem, oncancel: close }} />
 			{:else}
-				<RoutingItemForm kind={editingItem.kind} raw={editingItem.raw} custom={c} nodes={data.nodes} {locked} {saving} onsubmit={saveItem} oncancel={close} />
+				<LazyPanel load={loadRoutingItemForm} props={{ kind: editingItem.kind, raw: editingItem.raw, custom: c, nodes: data.nodes, locked, saving, onsubmit: saveItem, oncancel: close }} />
 			{/if}
 		{/if}
 	</Drawer>

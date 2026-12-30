@@ -5,7 +5,7 @@
  * 配置写入会话暂存（页面保存后立即带回滚应用）；订阅/规则库更新、连通性检查、清空日志、重启为即时操作。
  * 关闭代理即 main_node = 'nil'；自定义分流模式下主节点不生效，开关对应 routing.default_outbound。服务端不在页面范围内。
  */
-import { probe, readFile, isIPv4, isHostname, isMac, toList as list, ignoreNotFound } from '@sight/sdk/lib';
+import { probe, notInstalled, readFile, isIPv4, isHostname, isMac, toList as list, ignoreNotFound } from '@sight/sdk/lib';
 import { OFF, URLTEST, CUSTOM, DEFAULT_MODE, PROXY_MODES, DEFAULT_PROXY_MODE, DEFAULT_AUTO_UPDATE_TIME, DEFAULT_DNS, DEFAULT_CHINA_DNS, DEFAULT_COMMON_PORTS, DEFAULT_LOG_LEVEL, LOGS, SITES, ACCESS, DEVICE_RULES, RESOURCES, DOMAIN_LISTS, LOG_LEVELS } from './constants.js';
 import { planRouting, planTraffic, leaveCustomNode, validateMainUrltest, planMainUrltest } from './traffic.js';
 import { parseDomains, validDomains, changedLists, updateResult } from './resources.js';
@@ -159,9 +159,26 @@ export function createHomeProxy(client, uci) {
 	return {
 		/** @returns {Promise<null | ReturnType<typeof shape> & { version: string, features: object }>} null = 未安装 */
 		async load() {
-			const features = await probe(client, 'sight.homeproxy', 'singbox_get_features');
-			if (!features) return null;
-			const [cfg, services] = await Promise.all([uci.load(CONFIG), client.call('service', 'list', { name: 'homeproxy' }).catch(() => null)]);
+			let features, cfg, services;
+			if (typeof client.batch === 'function' && uci._client === client) {
+				const [featRes, cfgRes, svcRes] = await client.batch([
+					['sight.homeproxy', 'singbox_get_features'],
+					['uci', 'get', { config: CONFIG }],
+					['service', 'list', { name: 'homeproxy' }],
+				]);
+				if (!featRes?.ok) {
+					if (notInstalled(featRes?.error)) return null;
+					throw featRes?.error || new Error('Request failed');
+				}
+				features = featRes.value;
+				if (!cfgRes?.ok) throw cfgRes?.error || new Error('Request failed');
+				cfg = cfgRes.value?.values || {};
+				services = svcRes?.ok ? svcRes.value : null;
+			} else {
+				features = await probe(client, 'sight.homeproxy', 'singbox_get_features');
+				if (!features) return null;
+				[cfg, services] = await Promise.all([uci.load(CONFIG), client.call('service', 'list', { name: 'homeproxy' }).catch(() => null)]);
+			}
 			return { ...shape(cfg, services), version: features.version || '', features };
 		},
 
@@ -221,7 +238,17 @@ export function createHomeProxy(client, uci) {
 		/* --- 节点 --- */
 		/** @returns {Promise<number>} 写入暂存的节点数 */
 		async importNodes(nodes, data) {
-			for (const { name, values } of planImport(nodes, data.importSettings, data.custom.order)) await uci.add(CONFIG, 'node', name, values);
+			const planned = planImport(nodes, data.importSettings, data.custom.order);
+			if (typeof client.batch === 'function' && uci._client === client && planned.length > 1) {
+				for (let i = 0; i < planned.length; i += 50) {
+					const chunk = planned.slice(i, i + 50);
+					const res = await client.batch(chunk.map(({ name, values }) => ['uci', 'add', { config: CONFIG, type: 'node', name, values }]));
+					const bad = res.find(r => !r?.ok);
+					if (bad) throw bad.error || new Error('Request failed');
+				}
+			} else {
+				for (const { name, values } of planned) await uci.add(CONFIG, 'node', name, values);
+			}
 			return nodes.length;
 		},
 		/** 新建（id 为空）或按计划改写节点；计划来自 node.js 的 planNode */
@@ -241,7 +268,16 @@ export function createHomeProxy(client, uci) {
 			const nextMain = cleanList(data.rawUrltestNodes || data.urltestNodes, 'main_urltest_nodes');
 			cleanList(data.rawUdpUrltestNodes, 'main_udp_urltest_nodes');
 			if (nextMain && nextMain.length < 2 && data.lastNode === URLTEST) configRemove.push('sight_last_node');
-			for (const id of ids) await uci.remove(CONFIG, id);
+			if (typeof client.batch === 'function' && uci._client === client && ids.length > 1) {
+				for (let i = 0; i < ids.length; i += 50) {
+					const chunk = ids.slice(i, i + 50);
+					const res = await client.batch(chunk.map(id => ['uci', 'delete', { config: CONFIG, section: id }]));
+					const bad = res.find(r => !r?.ok);
+					if (bad) throw bad.error || new Error('Request failed');
+				}
+			} else {
+				for (const id of ids) await uci.remove(CONFIG, id);
+			}
 			await apply('config', { values: configSet, remove: configRemove });
 		},
 
@@ -300,6 +336,12 @@ export function createHomeProxy(client, uci) {
 		/* --- 规则库与域名列表 --- */
 		/** @returns {Promise<Record<string, string | null>>} 规则库版本；文件不存在为 null。读取失败向上抛，不当作未下载 */
 		async resourceVersions() {
+			if (typeof client.batch === 'function') {
+				const res = await client.batch(RESOURCES.map(type => ['sight.homeproxy', 'resources_get_version', { type }]));
+				const bad = res.find(r => !r?.ok);
+				if (bad) throw bad.error || new Error('Request failed');
+				return Object.fromEntries(RESOURCES.map((type, i) => [type, res[i].value?.version || null]));
+			}
 			const r = await Promise.all(RESOURCES.map(type => call('resources_get_version', { type })));
 			return Object.fromEntries(RESOURCES.map((type, i) => [type, r[i]?.version || null]));
 		},
@@ -317,6 +359,12 @@ export function createHomeProxy(client, uci) {
 		},
 		/** @returns {Promise<{ proxy_list: string[], direct_list: string[] }>} */
 		async domainLists() {
+			if (typeof client.batch === 'function') {
+				const res = await client.batch(DOMAIN_LISTS.map(type => ['sight.homeproxy', 'acllist_read', { type }]));
+				const bad = res.find(r => !r?.ok);
+				if (bad) throw bad.error || new Error('Request failed');
+				return Object.fromEntries(DOMAIN_LISTS.map((type, i) => [type, parseDomains(res[i].value?.content)]));
+			}
 			const r = await Promise.all(DOMAIN_LISTS.map(type => call('acllist_read', { type })));
 			return Object.fromEntries(DOMAIN_LISTS.map((type, i) => [type, parseDomains(r[i]?.content)]));
 		},
@@ -350,6 +398,15 @@ export function createHomeProxy(client, uci) {
 		readLog,
 		/** 代理开着但 sing-box 没运行时的原因（diagnose）；找不到原因时为 null */
 		async readDiagnosis() {
+			if (typeof client.batch === 'function') {
+				const [logRes, errRes] = await client.batch([
+					['file', 'read', { path: '/var/run/homeproxy/homeproxy.log' }],
+					['sight.homeproxy', 'client_errors'],
+				]);
+				if (!errRes?.ok) throw errRes?.error || new Error('Request failed');
+				const service = logRes?.ok && typeof logRes.value?.data === 'string' ? logRes.value.data : null;
+				return diagnose(service, errRes.value?.lines || []);
+			}
 			const [service, errors] = await Promise.all([readLog('homeproxy'), call('client_errors')]);
 			return diagnose(service, errors?.lines || []);
 		},

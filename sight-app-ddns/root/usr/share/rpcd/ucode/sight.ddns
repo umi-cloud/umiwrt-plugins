@@ -4,12 +4,24 @@
 
 'use strict';
 
-import { readfile, popen, stat, glob, unlink } from 'fs';
+import { access, readfile, popen, stat, glob, unlink } from 'fs';
 import { isnan } from 'math';
 import { cursor } from 'uci';
+import { connect } from 'ubus';
 import { STATUS, fail, shellquote, init_enabled } from 'sight.rpc';
 
 const uci = cursor();
+let ubus_conn = null;
+function ubus_call(obj, method, args) {
+	if (!ubus_conn) ubus_conn = connect();
+	let res = ubus_conn?.call(obj, method, args);
+	if (res == null) {
+		ubus_conn?.disconnect();
+		ubus_conn = connect();
+		res = ubus_conn?.call(obj, method, args);
+	}
+	return res;
+}
 
 const ddns_log_path = '/var/log/ddns';
 const ddns_package_path = '/usr/share/ddns';
@@ -27,10 +39,8 @@ function uptime() {
 }
 
 function killcmd(procid, signal) {
-	if (!signal) {
-		signal = 0;
-	}
-	// by default, we simply re-nice a process to check it is running
+	if (!signal)
+		return access(`/proc/${procid}`) ? 0 : 1;
 	return system(`kill -${signal} ${procid}`);
 }
 
@@ -38,11 +48,30 @@ function trimnonewline(input) {
 	return replace(trim(input), /\n/g, '');
 }
 
+/* 常见日期格式直接用 ucode localtime() 格式化（0 fork），仅非常规 strftime 占位符回退 date 子进程 */
+function format_epoch_fast(ts, fmt) {
+	const t = localtime(ts);
+	if (!t) return null;
+	if (fmt == '%F %R')
+		return sprintf('%04d-%02d-%02d %02d:%02d', t.year, t.mon, t.mday, t.hour, t.min);
+	if (fmt == '%F %T')
+		return sprintf('%04d-%02d-%02d %02d:%02d:%02d', t.year, t.mon, t.mday, t.hour, t.min, t.sec);
+	if (fmt == '%Y-%m-%d %H:%M')
+		return sprintf('%04d-%02d-%02d %02d:%02d', t.year, t.mon, t.mday, t.hour, t.min);
+	if (fmt == '%Y-%m-%d %H:%M:%S')
+		return sprintf('%04d-%02d-%02d %02d:%02d:%02d', t.year, t.mon, t.mday, t.hour, t.min, t.sec);
+	return null;
+}
+
 function get_date(seconds, format) {
 	const ts = int(seconds);
 	if (isnan(ts))
 		return '';
-	const p = popen(`date -d @${ts} ${shellquote('+' + (format || '%F %R'))} 2>/dev/null`, 'r');
+	const fmt = format || '%F %R';
+	const fast = format_epoch_fast(ts, fmt);
+	if (fast != null)
+		return fast;
+	const p = popen(`date -d @${ts} ${shellquote('+' + fmt)} 2>/dev/null`, 'r');
 	const line = p?.read?.('line');
 	p?.close();
 	return trimnonewline(line || '');
@@ -115,7 +144,26 @@ const methods = {
 				uci.unload('ddns');
 				return { error: 'No such DDNS entry' };
 			}
+			const ip_source = uci.get('ddns', name, 'ip_source') || 'network';
+			const use_ipv6 = uci.get('ddns', name, 'use_ipv6') == '1';
+			const ip_network = uci.get('ddns', name, 'ip_network') || (use_ipv6 ? 'wan6' : 'wan');
 			uci.unload('ddns');
+
+			/* 默认 ip_source=network 直接从 netifd ubus 读取接口地址（0 fork，< 2 ms），无需加载整套 ddns shell 脚本 */
+			if (ip_source == 'network' && match(ip_network, /^[A-Za-z0-9_.-]+$/)) {
+				const st = ubus_call(`network.interface.${ip_network}`, 'status', {});
+				const addrs = st?.[use_ipv6 ? 'ipv6-address' : 'ipv4-address'];
+				if (type(addrs) == 'array') {
+					for (let a in addrs) {
+						const ip = a?.address;
+						if (type(ip) == 'string' && match(ip, /^[0-9A-Fa-f:.]+$/)) {
+							if (!use_ipv6 || substr(lc(ip), 0, 4) != 'fe80')
+								return { ip };
+						}
+					}
+				}
+				return { ip: null };
+			}
 
 			const rand = readfile('/dev/urandom', 6);
 			const suffix = length(rand) == 6 ? hexenc(rand) : `${time()}`;

@@ -149,14 +149,49 @@ export function createAdblock(client, uci) {
 	return {
 		/** 未安装 adblock-fast（配置不存在）时返回 null */
 		async load() {
-			const [cfg, svc, extra] = await Promise.all([
-				uci.load('adblock-fast').catch(e => { ignoreNotFound(e); return null; }),
-				/* 服务没在 procd 登记时返回空对象，读取失败照常报错，不当成已停止 */
+			let cfg, svc, extra;
+			if (typeof client.batch === 'function' && uci._client === client) {
+				const [cfgRes, svcRes, extraRes] = await client.batch([
+					['uci', 'get', { config: 'adblock-fast' }],
+					['service', 'list', { name: 'adblock-fast' }],
+					['sight.adblock-fast', 'status'],
+				]);
+				if (!cfgRes?.ok) {
+					ignoreNotFound(cfgRes?.error);
+					return null;
+				}
+				if (!svcRes?.ok) throw svcRes?.error || new Error('Request failed');
+				if (!extraRes?.ok) throw extraRes?.error || new Error('Request failed');
+				cfg = cfgRes.value?.values || {};
+				svc = svcRes.value;
+				extra = extraRes.value;
+			} else {
+				[cfg, svc, extra] = await Promise.all([
+					uci.load('adblock-fast').catch(e => { ignoreNotFound(e); return null; }),
+					/* 服务没在 procd 登记时返回空对象，读取失败照常报错，不当成已停止 */
+					client.call('service', 'list', { name: 'adblock-fast' }),
+					rpc('status'),
+				]);
+			}
+			if (!cfg) return null;
+			return { config: readConfig(cfg), status: readStatus(svc?.['adblock-fast'], extra) };
+		},
+		/** 轻量状态轮询：更新或暂停期间仅回读 procd 与状态，不重复读取完整 UCI 列表配置 */
+		async loadStatus() {
+			if (typeof client.batch === 'function') {
+				const [svcRes, extraRes] = await client.batch([
+					['service', 'list', { name: 'adblock-fast' }],
+					['sight.adblock-fast', 'status'],
+				]);
+				if (!svcRes?.ok) throw svcRes?.error || new Error('Request failed');
+				if (!extraRes?.ok) throw extraRes?.error || new Error('Request failed');
+				return readStatus(svcRes.value?.['adblock-fast'], extraRes.value);
+			}
+			const [svc, extra] = await Promise.all([
 				client.call('service', 'list', { name: 'adblock-fast' }),
 				rpc('status'),
 			]);
-			if (!cfg) return null;
-			return { config: readConfig(cfg), status: readStatus(svc?.['adblock-fast'], extra) };
+			return readStatus(svc?.['adblock-fast'], extra);
 		},
 		/** 写入会话暂存（不应用） */
 		async save(before, form) {

@@ -150,3 +150,27 @@ test('DDNS 状态读不到时域名为未知，不当作等待首次更新', asy
 	assert.equal(entryState({ enabled: true, status: undefined }, true), 'unknown');
 	assert.equal(entryState({ enabled: true, status: null }, true), 'waiting');
 });
+
+test('DDNS 批量加载：同源 client/uci 时 load 合并为单次 batch', async () => {
+	let batchCount = 0;
+	const client = {
+		call: async () => { throw new Error('unexpected single call'); },
+		batch: async calls => {
+			batchCount++;
+			assert.equal(calls.length, 5);
+			return [
+				{ ok: true, value: { _enabled: true, _version: '2.8.2' } },
+				{ ok: true, value: { values: { a: { '.name': 'a', '.type': 'service', enabled: '1', domain: 'a.example', service_name: 'duckdns.org' } } } },
+				{ ok: true, value: { a: { ip: '1.2.3.4' } } },
+				{ ok: true, value: { entries: [{ type: 'file', name: 'duckdns.org.json' }] } },
+				{ ok: true, value: { values: { wan: { '.name': 'wan', '.type': 'interface' } } } },
+			];
+		},
+	};
+	const uci = { _client: client };
+	const res = await createDdns(client, uci).load();
+	assert.equal(batchCount, 1);
+	assert.equal(res.enabled, true);
+	assert.deepEqual(res.providers, ['duckdns.org']);
+	assert.deepEqual(res.networks, ['wan']);
+});

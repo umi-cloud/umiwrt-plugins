@@ -6,7 +6,7 @@
 
 	/* 维护分区下半区：服务日志与 sing-box 日志、跟随（每 5 秒刷新）、sing-box 日志级别、清空。
 	   采用与宿主系统日志一致的 flush 卡片 + 顶部工具条布局；logName 可由页面指定（诊断里的「查看日志」）。 */
-	let { data, svc, locked = false, write, run, active = false, logName = $bindable('homeproxy') } = $props();
+	let { data, svc, locked = false, write, run, active = false, logName = $bindable('homeproxy'), onlogname } = $props();
 	const tabsId = $props.id();
 	const POLL_MS = 5000;
 	let alive = true, request = 0;
@@ -21,7 +21,7 @@
 	}
 	$effect(() => { if (active) { logName; load(); } });
 	const poller = createPoller(() => load(true), POLL_MS);
-	$effect(() => { if (follow && active) poller.start(); else poller.stop(); });
+	$effect(() => { if (follow && active) poller.start({ immediate: false }); else poller.stop(); });
 	onDestroy(() => { alive = false; poller.stop(); });
 
 	/* sing-box 日志级别：改动随配置应用重载 HomeProxy；应用失败或被放弃时选择框回到已保存的值 */
@@ -47,7 +47,7 @@
 
 <Card icon="logs" flush>
 	<div class="log-tools">
-		<Tabs id={tabsId} label={t('Logs')} size="compact" items={LOGS.map(l => ({ value: l, label: logLabel(l) }))} bind:value={logName} />
+		<Tabs id={tabsId} label={t('Logs')} size="compact" items={LOGS.map(l => ({ value: l, label: logLabel(l) }))} bind:value={logName} onchange={v => onlogname?.(v)} />
 		<span class="log-actions hp-actions">
 			{#if logName === 'sing-box-c'}
 				<Select size="compact" bind:value={level} disabled={locked} aria-label={t('Log level')} title={t('Changing the level reloads HomeProxy. Use info or debug while troubleshooting, then set it back to warn. The log is trimmed at 50 KB.')}

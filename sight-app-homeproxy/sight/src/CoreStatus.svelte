@@ -45,7 +45,7 @@
 	/* 进入分区和配置重载（开关代理等）后都重读 */
 	$effect(() => { if (active && data) load(); });
 	const poller = createPoller(load, POLL_MS);
-	$effect(() => { if (active && task?.kind === 'running') poller.start(); else poller.stop(); });
+	$effect(() => { if (active && task?.kind === 'running') poller.start({ immediate: false }); else poller.stop(); });
 	onDestroy(() => { alive = false; version++; poller.stop(); });
 
 	const busyTask = $derived(locked || uploading || task?.kind === 'running');
