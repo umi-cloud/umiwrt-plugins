@@ -1,65 +1,412 @@
 #!/bin/sh
-# 由 sight.homeproxy 的 core_start 在后台启动：检查或更新 sing-box，结果写回 /var/run/sight-homeproxy/core.json
-# 参数：动作（check | upgrade） 开始时间（Unix 秒）
+# 由 sight.homeproxy 的 core_start 在后台启动：检查、下载/上传二进制或通过 apk 更新 sing-box，
+# 以及从内存备份回滚；结果写回 /var/run/sight-homeproxy/core.json。
+# 参数：action started [source] [mirror] [version]
 DIR=/var/run/sight-homeproxy
-action="$1" started="$2"
-case "$started" in ''|*[!0-9]*) started=0 ;; esac
+BIN=/usr/bin/sing-box
+BACKUP="$DIR/sing-box.bak"
+UPLOAD=/tmp/sing-box-upload
+CFG=/var/run/homeproxy/sing-box-c.json
 
+action="$1"
+started="$2"
+source="${3:-binary}"
+mirror="${4:-}"
+target_ver="${5:-}"
+case "$started" in ''|*[!0-9]*) started=0 ;; esac
+[ "$source" = "apk" ] || source="binary"
+
+mkdir -p "$DIR"
 [ -d "$DIR" ] && [ ! -L "$DIR" ] || exit 1
 if command -v flock >/dev/null 2>&1; then
 	exec 9>"$DIR/core.run.lock"
 	flock -n 9 || exit 0
 fi
 
-# 结果文件是手工拼的 JSON：写进去的值只保留版本号允许的字符，避免 apk 输出里的引号破坏文件
+# 结果文件为手工拼装 JSON，值仅保留版本允许字符
 clean() {
 	printf '%s' "$1" | tr -cd 'A-Za-z0-9._~+-'
 }
 state() {
-	printf '{"action":"%s","state":"%s","started":%s,"pid":%s%s}\n' \
-		"$action" "$1" "$started" "$$" "$2" > "$DIR/core.json.tmp"
+	printf '{"action":"%s","source":"%s","state":"%s","started":%s,"pid":%s%s}\n' \
+		"$action" "$source" "$1" "$started" "$$" "$2" > "$DIR/core.json.tmp"
 	mv "$DIR/core.json.tmp" "$DIR/core.json"
 }
+bin_version() {
+	[ -x "$1" ] || return 0
+	clean "$("$1" version 2>/dev/null | sed -n 's/^sing-box version //p' | head -n 1)"
+}
+apk_version() {
+	command -v apk >/dev/null 2>&1 || return 0
+	clean "$(apk query --installed --network=no --format json --fields version sing-box 2>/dev/null | jsonfilter -e '@[0].version' 2>/dev/null)"
+}
 installed() {
-	clean "$(apk query --installed --network=no --format json --fields version sing-box 2>/dev/null | jsonfilter -e '@[0].version')"
+	local v
+	v="$(bin_version "$BIN")"
+	[ -n "$v" ] && { printf '%s' "$v"; return 0; }
+	apk_version
 }
 client_running() {
-	[ "$(ubus call service list '{"name":"homeproxy"}' 2>/dev/null | jsonfilter -e '@.homeproxy.instances["sing-box-c"].running')" = "true" ]
+	[ "$(ubus call service list '{"name":"homeproxy"}' 2>/dev/null | jsonfilter -e '@.homeproxy.instances["sing-box-c"].running' 2>/dev/null)" = "true" ]
 }
-# 被中止时也留下结果，页面不会一直显示进行中
-trap 'state failed ",\"code\":143,\"finished\":$(date +%s)"; exit 143' TERM INT
+detect_arch() {
+	case "$(uname -m 2>/dev/null)" in
+		aarch64|arm64) echo "arm64" ;;
+		x86_64|amd64) echo "amd64" ;;
+		armv7l|armv7*) echo "armv7" ;;
+		armv6l|armv6*) echo "armv6" ;;
+		i386|i686) echo "386" ;;
+		riscv64) echo "riscv64" ;;
+		loongarch64) echo "loong64" ;;
+		mips64el) echo "mips64le" ;;
+		mipsel) echo "mipsle" ;;
+		*) echo "" ;;
+	esac
+}
+# 不同架构在 SagerNet/sing-box Release 中资产命名略有差异，按优先顺序列出候选文件名
+asset_candidates() {
+	local ver="$1" arch="$2"
+	case "$arch" in
+		arm64|amd64|armv7|386|riscv64|loong64)
+			printf '%s\n' \
+				"sing-box-${ver}-linux-${arch}-musl.tar.gz" \
+				"sing-box-${ver}-linux-${arch}.tar.gz"
+			;;
+		mipsle)
+			printf '%s\n' \
+				"sing-box-${ver}-linux-mipsle-softfloat-musl.tar.gz" \
+				"sing-box-${ver}-linux-mipsle.tar.gz"
+			;;
+		*)
+			printf '%s\n' "sing-box-${ver}-linux-${arch}.tar.gz"
+			;;
+	esac
+}
+# 为 GitHub URL 拼接可选镜像前缀（如 https://ghfast.top/）
+apply_mirror() {
+	local url="$1"
+	if [ -n "$mirror" ]; then
+		case "$mirror" in
+			*/) printf '%s%s' "$mirror" "$url" ;;
+			*) printf '%s/%s' "$mirror" "$url" ;;
+		esac
+	else
+		printf '%s' "$url"
+	fi
+}
+fetch_file() {
+	local out="$1" url="$2" timeout="${3:-60}"
+	if [ -x /usr/bin/curl ]; then
+		/usr/bin/curl -fsSL --connect-timeout 15 --max-time "$timeout" -A "sight-homeproxy" -o "$out" -- "$url"
+	elif [ -x /usr/bin/wget ]; then
+		/usr/bin/wget --timeout=15 --tries=2 --max-redirect=5 -q -O "$out" -- "$url"
+	elif [ -x /bin/uclient-fetch ]; then
+		/bin/uclient-fetch -T 20 -q -O "$out" -- "$url"
+	else
+		echo "No HTTP client (curl/wget/uclient-fetch) available." >&2
+		return 127
+	fi
+}
+read_magic() {
+	local file="$1" bytes="$2"
+	if command -v hexdump >/dev/null 2>&1; then
+		hexdump -n "$bytes" -ve '1/1 "%02x"' "$file" 2>/dev/null
+	elif command -v od >/dev/null 2>&1; then
+		dd if="$file" bs="$bytes" count=1 2>/dev/null | od -An -tx1 | tr -d ' \n'
+	fi
+}
+# 获取 SagerNet/sing-box 最新正式版版本号（去前导 v）
+fetch_latest_github() {
+	local tmp_json="$1" api_url tag
+	api_url="$(apply_mirror "https://api.github.com/repos/SagerNet/sing-box/releases/latest")"
+	if fetch_file "$tmp_json" "$api_url" 25 2>/dev/null; then
+		tag="$(jsonfilter -i "$tmp_json" -e '@.tag_name' 2>/dev/null | head -n 1)"
+		tag="$(clean "${tag#v}")"
+		if [ -n "$tag" ]; then
+			printf '%s' "$tag"
+			return 0
+		fi
+	fi
+	# 回退：镜像若不支持 api.github.com，直连查 API 或通过 releases/latest 重定向解析 tag
+	if [ -n "$mirror" ] && fetch_file "$tmp_json" "https://api.github.com/repos/SagerNet/sing-box/releases/latest" 25 2>/dev/null; then
+		tag="$(jsonfilter -i "$tmp_json" -e '@.tag_name' 2>/dev/null | head -n 1)"
+		tag="$(clean "${tag#v}")"
+		if [ -n "$tag" ]; then
+			printf '%s' "$tag"
+			return 0
+		fi
+	fi
+	if [ -x /usr/bin/curl ]; then
+		tag="$(/usr/bin/curl -sSI --connect-timeout 15 --max-time 25 "$(apply_mirror "https://github.com/SagerNet/sing-box/releases/latest")" 2>/dev/null \
+			| sed -n 's/^[Ll]ocation:.*\/tag\/\([^[:space:]]*\).*/\1/p' | head -n 1)"
+		tag="$(clean "${tag#v}")"
+		if [ -n "$tag" ]; then
+			printf '%s' "$tag"
+			return 0
+		fi
+	fi
+	return 1
+}
+
+# 校验候选二进制（ELF 魔数 + version + 现有配置 check），备份旧版到 tmpfs 并替换，重启失败自动回滚
+install_binary() {
+	local candidate="$1"
+	local magic new_ver was_running=0
+	restarted=false
+	restart_failed=false
+
+	[ -f "$candidate" ] || { echo "Candidate binary not found."; return 1; }
+	magic="$(read_magic "$candidate" 4)"
+	if [ "$magic" != "7f454c46" ]; then
+		echo "Uploaded or downloaded file is not a valid Linux ELF binary."
+		return 1
+	fi
+	chmod 0755 "$candidate"
+
+	new_ver="$(bin_version "$candidate")"
+	if [ -z "$new_ver" ]; then
+		echo "Binary failed to execute 'sing-box version' (wrong architecture or corrupted file)."
+		"$candidate" version 2>&1 || true
+		return 1
+	fi
+	echo "Verified binary: sing-box $new_ver"
+
+	if [ -s "$CFG" ]; then
+		echo "Checking compatibility with current HomeProxy configuration..."
+		if ! "$candidate" check -c "$CFG" 2>&1; then
+			echo "Configuration check failed; keeping existing binary unchanged."
+			return 1
+		fi
+	fi
+
+	client_running && was_running=1
+	if [ "$was_running" = 1 ]; then
+		/etc/init.d/homeproxy stop >/dev/null 2>&1 || true
+	fi
+
+	# 先将旧二进制备份到 tmpfs（不额外占用闪存），再释放旧文件空间并写入新二进制
+	if [ -x "$BIN" ]; then
+		if cp -f "$BIN" "$BACKUP.tmp" 2>/dev/null && chmod 0755 "$BACKUP.tmp" && mv -f "$BACKUP.tmp" "$BACKUP"; then
+			:
+		else
+			rm -f "$BACKUP.tmp"
+			echo "Warning: could not back up previous binary to tmpfs (low free RAM)."
+		fi
+	fi
+
+	if ! cp -f "$candidate" "$BIN.new" 2>/dev/null; then
+		rm -f "$BIN.new"
+		# 低闪存场景：已备份到 tmpfs 后先删旧文件再写入
+		if [ -x "$BACKUP" ]; then
+			rm -f "$BIN"
+			if ! cp -f "$candidate" "$BIN.new"; then
+				rm -f "$BIN.new"
+				cp -f "$BACKUP" "$BIN" && chmod 0755 "$BIN"
+				[ "$was_running" = 1 ] && /etc/init.d/homeproxy start >/dev/null 2>&1 || true
+				echo "Insufficient space on /usr/bin; restored previous binary."
+				return 1
+			fi
+		else
+			echo "Failed to write $BIN (insufficient space or read-only filesystem)."
+			return 1
+		fi
+	fi
+	chmod 0755 "$BIN.new"
+	mv -f "$BIN.new" "$BIN"
+
+	if [ "$was_running" = 1 ]; then
+		if /etc/init.d/homeproxy start 2>&1; then
+			sleep 2
+			if client_running; then
+				restarted=true
+			else
+				echo "sing-box exited immediately after start; rolling back to previous binary..."
+				restart_failed=true
+			fi
+		else
+			echo "HomeProxy failed to start with new binary; rolling back..."
+			restart_failed=true
+		fi
+		if [ "$restart_failed" = true ] && [ -x "$BACKUP" ]; then
+			if cp -f "$BACKUP" "$BIN.rb" && chmod 0755 "$BIN.rb" && mv -f "$BIN.rb" "$BIN"; then
+				rm -f "$BACKUP"
+				/etc/init.d/homeproxy start >/dev/null 2>&1 || true
+				echo "Rolled back to previous sing-box ($(bin_version "$BIN"))."
+			fi
+			return 1
+		fi
+	fi
+	return 0
+}
+
+# 从归档（.tar.gz）或裸 ELF 提取候选 sing-box 二进制；诊断日志写到 stderr，stdout 仅返回路径
+extract_candidate() {
+	local input="$1" workdir="$2"
+	local magic extracted
+	mkdir -p "$workdir"
+	magic="$(read_magic "$input" 2)"
+	if [ "$magic" = "1f8b" ]; then
+		echo "Extracting gzip archive..." >&2
+		if ! tar -xzf "$input" -C "$workdir" >&2; then
+			echo "Failed to extract tar.gz archive." >&2
+			return 1
+		fi
+		extracted="$(find "$workdir" -type f -name 'sing-box' | head -n 1)"
+		if [ -z "$extracted" ]; then
+			echo "No 'sing-box' binary found inside the archive." >&2
+			return 1
+		fi
+		printf '%s' "$extracted"
+		return 0
+	fi
+	cp -f "$input" "$workdir/sing-box"
+	printf '%s' "$workdir/sing-box"
+}
+
+WORK="$(mktemp -d /tmp/sight-singbox.XXXXXX)"
+cleanup() {
+	rm -rf "$WORK" "$UPLOAD"
+}
+trap 'cleanup; state failed ",\"code\":143,\"finished\":$(date +%s)"; exit 143' TERM INT
 
 state running ""
 current="$(installed)"
+rc=0
+extra=""
+
 case "$action" in
 	check)
-		# 刷新索引；个别软件源失败（如插件源暂时访问不到）不算检查失败，只要能算出结果
-		apk update
-		update_rc=$?
-		# 有新版时模拟升级会输出 "Upgrading sing-box (旧 -> 新)"；个别源离线时允许基于已刷新源继续计算
-		simulate="$(apk upgrade --simulate --network=no --force-missing-repositories sing-box 2>/dev/null)"
-		simulate_rc=$?
-		latest="$(clean "$(printf '%s\n' "$simulate" | sed -n 's/.*Upgrading sing-box (.* -> \([^)]*\)).*/\1/p' | head -n 1)")"
-		# 模拟升级失败就无法判断有没有新版；索引没刷新成功（update_code 非 0）只作提示
-		rc=$simulate_rc
-		extra=",\"current\":\"$current\",\"latest\":\"$latest\",\"update_code\":$update_rc"
+		if [ "$source" = "apk" ]; then
+			if ! command -v apk >/dev/null 2>&1; then
+				echo "apk is not available on this device."
+				rc=1
+			else
+				apk update
+				update_rc=$?
+				simulate="$(apk upgrade --simulate --network=no --force-missing-repositories sing-box 2>/dev/null)"
+				simulate_rc=$?
+				latest="$(clean "$(printf '%s\n' "$simulate" | sed -n 's/.*Upgrading sing-box (.* -> \([^)]*\)).*/\1/p' | head -n 1)")"
+				rc=$simulate_rc
+				extra=",\"current\":\"$current\",\"latest\":\"$latest\",\"update_code\":$update_rc"
+			fi
+		else
+			arch="$(detect_arch)"
+			if [ -z "$arch" ]; then
+				echo "Unsupported CPU architecture: $(uname -m)"
+				rc=1
+			else
+				echo "Checking latest SagerNet/sing-box release for linux-$arch-musl..."
+				latest="$(fetch_latest_github "$WORK/release.json")"
+				if [ -z "$latest" ]; then
+					echo "Could not query latest release from GitHub. Try setting a mirror prefix or uploading a binary."
+					rc=1
+				else
+					echo "Latest release: $latest (installed: ${current:-none})"
+					if [ "$latest" = "$current" ]; then
+						latest=""
+					fi
+					extra=",\"current\":\"$current\",\"latest\":\"$latest\""
+				fi
+			fi
+		fi
 		;;
 	upgrade)
-		# 代理在运行时，装好新版后重启，让新版本生效；重启失败（新版与配置不兼容等）单独记录：新版已装上，不算更新失败
-		was_running=0
-		client_running && was_running=1
-		apk upgrade -U --force-missing-repositories sing-box
-		rc=$?
-		now="$(installed)"
-		restarted=false restart_failed=false
-		if [ "$rc" -eq 0 ] && [ "$now" != "$current" ] && [ "$was_running" = 1 ]; then
-			if /etc/init.d/homeproxy restart; then restarted=true; else restart_failed=true; fi
+		if [ "$source" = "apk" ]; then
+			if ! command -v apk >/dev/null 2>&1; then
+				echo "apk is not available on this device."
+				rc=1
+			else
+				was_running=0
+				client_running && was_running=1
+				apk upgrade -U --force-missing-repositories sing-box
+				rc=$?
+				now="$(installed)"
+				restarted=false restart_failed=false
+				if [ "$rc" -eq 0 ] && [ "$now" != "$current" ] && [ "$was_running" = 1 ]; then
+					if /etc/init.d/homeproxy restart; then restarted=true; else restart_failed=true; fi
+				fi
+				extra=",\"from\":\"$current\",\"current\":\"$now\",\"restarted\":$restarted,\"restart_failed\":$restart_failed"
+			fi
+		else
+			arch="$(detect_arch)"
+			if [ -z "$arch" ]; then
+				echo "Unsupported CPU architecture: $(uname -m)"
+				rc=1
+			else
+				ver="$(clean "${target_ver#v}")"
+				if [ -z "$ver" ]; then
+					ver="$(fetch_latest_github "$WORK/release.json")"
+				fi
+				if [ -z "$ver" ]; then
+					echo "Could not resolve target sing-box version from GitHub."
+					rc=1
+				else
+					downloaded=0
+					for asset in $(asset_candidates "$ver" "$arch"); do
+						raw_url="https://github.com/SagerNet/sing-box/releases/download/v${ver}/${asset}"
+						dl_url="$(apply_mirror "$raw_url")"
+						echo "Downloading $dl_url ..."
+						if fetch_file "$WORK/pkg.tar.gz" "$dl_url" 180; then
+							downloaded=1
+							break
+						fi
+						rm -f "$WORK/pkg.tar.gz"
+					done
+					if [ "$downloaded" = 1 ]; then
+						cand="$(extract_candidate "$WORK/pkg.tar.gz" "$WORK/extract")"
+						rm -f "$WORK/pkg.tar.gz"
+						if [ -n "$cand" ] && install_binary "$cand"; then
+							now="$(installed)"
+							extra=",\"from\":\"$current\",\"current\":\"$now\",\"restarted\":$restarted,\"restart_failed\":$restart_failed"
+						else
+							rc=1
+						fi
+					else
+						echo "Download failed for sing-box v${ver} (${arch})."
+						rc=1
+					fi
+				fi
+			fi
 		fi
-		extra=",\"from\":\"$current\",\"current\":\"$now\",\"restarted\":$restarted,\"restart_failed\":$restart_failed"
 		;;
-	*) rc=1 extra="" ;;
+	install_upload)
+		source="binary"
+		if [ ! -s "$UPLOAD" ]; then
+			echo "Uploaded file is missing or empty."
+			rc=1
+		else
+			cand="$(extract_candidate "$UPLOAD" "$WORK/extract")"
+			rm -f "$UPLOAD"
+			if [ -n "$cand" ] && install_binary "$cand"; then
+				now="$(installed)"
+				extra=",\"from\":\"$current\",\"current\":\"$now\",\"restarted\":$restarted,\"restart_failed\":$restart_failed"
+			else
+				rc=1
+			fi
+		fi
+		;;
+	rollback)
+		source="binary"
+		if [ ! -x "$BACKUP" ]; then
+			echo "No backup binary available for rollback."
+			rc=1
+		else
+			cp -f "$BACKUP" "$WORK/rollback-bin"
+			if install_binary "$WORK/rollback-bin"; then
+				now="$(installed)"
+				extra=",\"from\":\"$current\",\"current\":\"$now\",\"restarted\":$restarted,\"restart_failed\":$restart_failed"
+			else
+				rc=1
+			fi
+		fi
+		;;
+	*)
+		echo "Unknown action: $action"
+		rc=1
+		;;
 esac
 
+cleanup
 if [ "$rc" -eq 0 ]; then
 	state done ",\"code\":0,\"finished\":$(date +%s)$extra"
 else

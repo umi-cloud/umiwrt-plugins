@@ -8,7 +8,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=sight-app-adblock-fast
 PKG_VERSION:=1.3.1
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 
 PKG_LICENSE:=GPL-2.0-only
 PKG_LICENSE_FILES:=LICENSE
@@ -21,9 +21,9 @@ define Package/sight-app-adblock-fast
   SUBMENU:=Web Servers/Proxies
   TITLE:=Ad blocking page for Sight
   PKGARCH:=all
-  # 启动项接口 sight.setInitAction 与 sight.rpc（ensure_run_dir / task_lock）要求 sight-ui 0.16.0 及以上
-  EXTRA_DEPENDS:=sight-ui (>=0.16.0)
-  DEPENDS:=+adblock-fast +rpcd +rpcd-mod-ucode +ucode-mod-fs +ucode-mod-uci +sight-ui
+  # 启动项接口 sight.setInitAction 与 sight.rpc（ensure_run_dir / task_lock）要求 sight 0.16.0 及以上
+  EXTRA_DEPENDS:=sight (>=0.16.0)
+  DEPENDS:=+adblock-fast +rpcd +rpcd-mod-ucode +ucode-mod-fs +ucode-mod-uci +sight
 endef
 
 define Package/sight-app-adblock-fast/description

@@ -1,10 +1,10 @@
 {
 	"id": "docker",
 	"sdk": 1,
-	"version": "1.7.1+13325fa8",
+	"version": "1.7.1+c843e6e6",
 	"path": "/docker",
 	"title": "Docker",
-	"description": "Run and manage containers, Compose projects, images, networks and volumes on the router.",
+	"description": "Run and manage containers, Compose projects, images, networks and volumes.",
 	"icon": "container",
 	"group": "applications",
 	"package": "sight-app-docker",

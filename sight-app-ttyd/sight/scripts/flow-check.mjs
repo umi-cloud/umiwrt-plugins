@@ -1,17 +1,17 @@
 #!/usr/bin/env node
 /*
- * 终端插件真实流程验收，需在装有 sight-ui 与本插件的专用容器运行。
+ * 终端插件真实流程验收，需在装有 sight 与本插件的专用容器运行。
  *   1. sight.ttyd 接口签名、ACL（只有本包权限组可用）、非 LAN 地址与非法 id 被拒
  *   2. 会话启动到就绪：一次性路径可访问、其它路径 404、系统日志不含一次性路径；结束后进程退出且记为手动结束
  *   3. 页面：进入工具分组，开启会话后列出状态，可结束
  * 浏览器所在的宿主连不到容器里的终端端口，终端页面在容器内用 uclient-fetch 验证。
- *   SIGHT_UI=/path/to/sight-ui LUCI_URL=http://127.0.0.1:8152 CONTAINER=<专用容器> node sight/scripts/flow-check.mjs
+ *   SIGHT_UI=/path/to/sight LUCI_URL=http://127.0.0.1:8152 CONTAINER=<专用容器> node sight/scripts/flow-check.mjs
  */
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const SIGHT_UI = process.env.SIGHT_UI?.trim();
-if (!SIGHT_UI) { console.error('必须设置 SIGHT_UI，指向 sight-ui 工程目录。'); process.exit(2); }
+if (!SIGHT_UI) { console.error('必须设置 SIGHT_UI，指向 sight 工程目录。'); process.exit(2); }
 const { createFlow } = await import(pathToFileURL(resolve(SIGHT_UI, 'scripts/lib/plugin-flow.mjs')).href);
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const { check, section, sleep, sh, ubus, denied, contract, withAclUser, browser, finish } = await createFlow({ id: 'ttyd', outDir: join(ROOT, '.visual-out/flow') });
@@ -27,8 +27,8 @@ section('接口签名');
 contract('sight.ttyd', { start: { host: 'String', tls: 'Boolean' }, status: { id: 'String' }, stop: { id: 'String' } });
 
 section('ACL 与参数');
-await withAclUser(['sight-ui'], async sid => check(denied(await ubus(sid, 'sight.ttyd', 'start', { host: '127.0.0.1' })), '只有 sight-ui 组的账号不能开终端'));
-await withAclUser(['sight-ui', 'sight-plugin-ttyd'], async sid => {
+await withAclUser(['sight'], async sid => check(denied(await ubus(sid, 'sight.ttyd', 'start', { host: '127.0.0.1' })), '只有 sight 组的账号不能开终端'));
+await withAclUser(['sight', 'sight-plugin-ttyd'], async sid => {
 	check((await ubus(sid, 'sight.ttyd', 'start', { host: '8.8.8.8' }))?.[0] === 6, '非 LAN 地址拒绝开终端');
 	check((await ubus(sid, 'sight.ttyd', 'status', { id: 'zzz' }))?.[0] === 2, '非法会话 id 拒绝');
 	check((await ubus(sid, 'sight.ttyd', 'status', { id: '0123456789abcdef' }))?.[0] === 4, '不存在的会话返回 NOT_FOUND');

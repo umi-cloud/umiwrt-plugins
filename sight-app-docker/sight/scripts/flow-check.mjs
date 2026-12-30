@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /*
- * Docker 的 Sight 页面真实流程验收，需在装有 dockerd、docker CLI、docker-compose、ttyd、sight-ui 与本插件的专用容器运行。
+ * Docker 的 Sight 页面真实流程验收，需在装有 dockerd、docker CLI、docker-compose、ttyd、sight 与本插件的专用容器运行。
  *   1. rpcd 接口签名逐字比对
  *   2. ACL：页面所需权限只来自本包的 sight-plugin-docker 组；不放行 docker CLI、exec 进容器、写容器文件、原始拉取/导入镜像；
  *      sight.docker 的方法拒绝不合格的参数（镜像引用、项目名、终端监听地址）
@@ -21,8 +21,8 @@
  *  13. 1.7.0：健康检查失败的提醒与详情（IP、环境变量）、数据目录在内存里的提醒；从 docker run 命令新建（默认日志上限）、镜像建议的端口与目录；
  *      仅本机监听、命名卷、额外权限与 VPN 一键项；macvlan 网络；批量按新配置重建（补日志上限）与存储空间的日志行；
  *      设置里挂载未挂载的盘并使用；换数据目录并迁移网络、卷数据与容器，再换回
- * 会修改并恢复配置。公共底座取自 sight-ui 工程：
- *   DOCKER_LOCAL=1 SIGHT_UI=/path/to/sight-ui LUCI_URL=http://127.0.0.1:8148 CONTAINER=<专用容器> node sight/scripts/flow-check.mjs
+ * 会修改并恢复配置。公共底座取自 sight 工程：
+ *   DOCKER_LOCAL=1 SIGHT_UI=/path/to/sight LUCI_URL=http://127.0.0.1:8148 CONTAINER=<专用容器> node sight/scripts/flow-check.mjs
  */
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -31,7 +31,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const SIGHT_UI = process.env.SIGHT_UI?.trim();
-if (!SIGHT_UI) { console.error('必须设置 SIGHT_UI，指向 sight-ui 工程目录。'); process.exit(2); }
+if (!SIGHT_UI) { console.error('必须设置 SIGHT_UI，指向 sight 工程目录。'); process.exit(2); }
 const { createFlow } = await import(pathToFileURL(resolve(SIGHT_UI, 'scripts/lib/plugin-flow.mjs')).href);
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const PKG = resolve(ROOT, '..');
@@ -95,10 +95,10 @@ contract('sight.docker', {
 });
 
 section('ACL：权限来自本包');
-await withAclUser(['sight-ui'], async sid => {
-	check(denied(await ubus(sid, 'sight.docker', 'version')) && denied(await ubus(sid, 'sight.docker', 'task_status')) && denied(await ubus(sid, 'uci', 'get', { config: 'dockerd' })), '只有 sight-ui 组的账号不能访问 Docker');
+await withAclUser(['sight'], async sid => {
+	check(denied(await ubus(sid, 'sight.docker', 'version')) && denied(await ubus(sid, 'sight.docker', 'task_status')) && denied(await ubus(sid, 'uci', 'get', { config: 'dockerd' })), '只有 sight 组的账号不能访问 Docker');
 });
-await withAclUser(['sight-ui', 'sight-plugin-docker'], async sid => {
+await withAclUser(['sight', 'sight-plugin-docker'], async sid => {
 	for (const [o, m, p] of [['sight.docker', 'version', {}], ['sight.docker.container', 'list', { query: { all: true } }], ['sight.docker.image', 'list', {}], ['sight.docker.network', 'list', { query: {} }],
 		['sight.docker.volume', 'list', { query: {} }], ['sight.docker', 'task_status', {}], ['sight.docker', 'compose_list', {}], ['sight.docker', 'terminal_status', { id: 'sight-web' }],
 		['sight.docker', 'logs', { id: 'sight-job', tail: 5 }], ['sight.docker', 'usage', {}], ['sight.docker', 'check_list', {}], ['sight.docker', 'search', { term: 'x;y' }], ['sight.docker', 'logs_usage', {}], ['sight.docker', 'root_status', {}], ['uci', 'get', { config: 'dockerd' }]])

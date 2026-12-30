@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /*
- * 广告过滤插件真实流程验收，需在装有 sight-ui、adblock-fast 与本插件的专用容器运行（需能联网下载拦截列表）。
- *   1. ACL：页面所需权限来自本包；sight-ui 组不能读写 adblock-fast 配置
+ * 广告过滤插件真实流程验收，需在装有 sight、adblock-fast 与本插件的专用容器运行（需能联网下载拦截列表）。
+ *   1. ACL：页面所需权限来自本包；sight 组不能读写 adblock-fast 配置
  *   2. 默认列表：去掉 adblock-fast 自带、未开启的预置列表，换成 anti-AD（预先勾选）与 adblockfilters Lite，只做一次
  *   3. 开启后没有任何列表时如实说明原因；开启一个小列表、加一条自定义拦截并自加一个列表（容器内 uhttpd 提供），
  *      保存应用后状态为拦截中，路由器的 DNS 对自定义域名不再返回真实地址；强制 DNS 开关写入配置
@@ -9,14 +9,14 @@
  *   5. 限时暂停：服务停止并显示暂停，立即恢复后重新拦截；移除自加列表后配置里删掉该段
  *   6. 自动更新：每周计划写入 crontab（与 luci-app-adblock-fast 同格式），关闭后删除，其它任务保留
  *   7. 结束时恢复原配置与 crontab、停止服务
- *   SIGHT_UI=/path/to/sight-ui LUCI_URL=http://127.0.0.1:8152 CONTAINER=<专用容器> node sight/scripts/flow-check.mjs
+ *   SIGHT_UI=/path/to/sight LUCI_URL=http://127.0.0.1:8152 CONTAINER=<专用容器> node sight/scripts/flow-check.mjs
  */
 import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const SIGHT_UI = process.env.SIGHT_UI?.trim();
-if (!SIGHT_UI) { console.error('必须设置 SIGHT_UI，指向 sight-ui 工程目录。'); process.exit(2); }
+if (!SIGHT_UI) { console.error('必须设置 SIGHT_UI，指向 sight 工程目录。'); process.exit(2); }
 const { createFlow } = await import(pathToFileURL(resolve(SIGHT_UI, 'scripts/lib/plugin-flow.mjs')).href);
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const { check, section, sleep, sh, ubus, denied, withAclUser, browser, finish } = await createFlow({ id: 'adblock-fast', outDir: join(ROOT, '.visual-out/flow') });
@@ -49,8 +49,8 @@ check(sh(`uci get adblock-fast.${antiAd}.enabled`).trim() === '0' && names().len
 const listSection = sectionOf(SMALL);
 
 section('ACL');
-await withAclUser(['sight-ui'], async sid => check(denied(await ubus(sid, 'uci', 'get', { config: 'adblock-fast' })), '只有 sight-ui 组的账号不能读取广告过滤配置'));
-await withAclUser(['sight-ui', 'sight-plugin-adblock-fast'], async sid => check((await ubus(sid, 'uci', 'get', { config: 'adblock-fast' }))?.[0] === 0, '加上本包权限组后可读取配置'));
+await withAclUser(['sight'], async sid => check(denied(await ubus(sid, 'uci', 'get', { config: 'adblock-fast' })), '只有 sight 组的账号不能读取广告过滤配置'));
+await withAclUser(['sight', 'sight-plugin-adblock-fast'], async sid => check((await ubus(sid, 'uci', 'get', { config: 'adblock-fast' }))?.[0] === 0, '加上本包权限组后可读取配置'));
 
 try {
 	await browser(async ({ page, waitFor, fill, go, apply, screenshot, clickText }) => {

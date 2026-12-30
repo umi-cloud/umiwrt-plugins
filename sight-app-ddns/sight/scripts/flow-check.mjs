@@ -1,18 +1,18 @@
 #!/usr/bin/env node
 /*
- * DDNS 的 Sight 页面真实流程验收，需在装有 ddns-scripts、sight-ui 与本插件（含 sight.ddns 后端）的专用容器运行。
+ * DDNS 的 Sight 页面真实流程验收，需在装有 ddns-scripts、sight 与本插件（含 sight.ddns 后端）的专用容器运行。
  *   1. rpcd 接口签名逐字比对
  *   2. ACL：页面所需权限只来自本包的 sight-plugin-ddns 组，helper 参数被篡改即拒绝
  *   3. 新增条目；地址来源 web / network / 其他来源（保持原样）切换后 uci 回读；高级选项写入、校验与清空；
  *      本机地址与解析地址比较；整体启停、立即更新、停止、日志、删除
- * 会修改并恢复配置。公共底座取自 sight-ui 工程：
- *   SIGHT_UI=/path/to/sight-ui LUCI_URL=http://127.0.0.1:8143 CONTAINER=<专用容器> node sight/scripts/flow-check.mjs
+ * 会修改并恢复配置。公共底座取自 sight 工程：
+ *   SIGHT_UI=/path/to/sight LUCI_URL=http://127.0.0.1:8143 CONTAINER=<专用容器> node sight/scripts/flow-check.mjs
  */
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const SIGHT_UI = process.env.SIGHT_UI?.trim();
-if (!SIGHT_UI) { console.error('必须设置 SIGHT_UI，指向 sight-ui 工程目录。'); process.exit(2); }
+if (!SIGHT_UI) { console.error('必须设置 SIGHT_UI，指向 sight 工程目录。'); process.exit(2); }
 const { createFlow } = await import(pathToFileURL(resolve(SIGHT_UI, 'scripts/lib/plugin-flow.mjs')).href);
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const { check, section, sleep, sh, ubus, denied, contract, withAclUser, browser, finish } = await createFlow({ id: 'ddns', outDir: join(ROOT, '.visual-out/flow') });
@@ -21,10 +21,10 @@ section('接口签名');
 contract('sight.ddns', { get_current_ip: { service_name: 'String' }, service_action: { service_name: 'String', action: 'String' }, get_services_log: { service_name: 'String' }, get_services_status: {}, get_ddns_state: {}, get_env: {} });
 
 section('ACL：权限来自本包');
-await withAclUser(['sight-ui'], async sid => {
-	check(denied(await ubus(sid, 'sight.ddns', 'get_ddns_state')) && denied(await ubus(sid, 'uci', 'get', { config: 'ddns' })), '只有 sight-ui 组的账号不能访问 DDNS');
+await withAclUser(['sight'], async sid => {
+	check(denied(await ubus(sid, 'sight.ddns', 'get_ddns_state')) && denied(await ubus(sid, 'uci', 'get', { config: 'ddns' })), '只有 sight 组的账号不能访问 DDNS');
 });
-await withAclUser(['sight-ui', 'sight-plugin-ddns'], async sid => {
+await withAclUser(['sight', 'sight-plugin-ddns'], async sid => {
 	for (const [o, m, p] of [['sight.ddns', 'get_ddns_state', {}], ['sight.ddns', 'get_services_status', {}], ['sight.ddns', 'get_current_ip', { service_name: 'no_such_entry' }], ['file', 'list', { path: '/usr/share/ddns/default' }], ['uci', 'get', { config: 'ddns' }]])
 		check((await ubus(sid, o, m, p))?.[0] === 0, `加上本包权限组后可调用 ${o}.${m}`);
 	check((await ubus(sid, 'sight.ddns', 'service_action', { service_name: 'no_such_entry', action: 'stop' }))?.[0] === 4, 'service_action 不存在的条目返回 NOT_FOUND');

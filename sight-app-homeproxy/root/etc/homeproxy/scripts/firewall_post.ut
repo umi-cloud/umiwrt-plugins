@@ -554,6 +554,7 @@ chain homeproxy_mangle_prerouting {
 
 chain homeproxy_mangle_output {
 	meta mark {{ self_mark }} counter return
+	udp dport 123 counter return
 
 	ip daddr @homeproxy_wan_proxy_addr_v4 counter goto homeproxy_mangle_mark
 	{% if (ipv6_support === '1'): %}
@@ -720,6 +721,7 @@ chain homeproxy_mangle_tun {
 chain homeproxy_mangle_tun_output {
 	meta mark {{ self_mark }} counter return
 	fib daddr type local counter return
+	udp dport 123 counter return
 
 	ip daddr @homeproxy_wan_proxy_addr_v4 counter goto homeproxy_mangle_tun_mark
 	{% if (ipv6_support === '1'): %}

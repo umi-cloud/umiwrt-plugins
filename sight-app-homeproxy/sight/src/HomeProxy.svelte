@@ -118,7 +118,7 @@
 		if (name === 'syslog') { await navigate('/tools?tab=logs'); return; }
 		if (await changeSection('maintenance')) logName = name;
 	}
-	const panel = $derived(Object.fromEntries(SECTIONS.map((s, i) => [s, { id: `${tabsId}-panel-${i}`, 'aria-labelledby': `${tabsId}-tab-${i}`, role: 'tabpanel', tabindex: '0', hidden: section !== s }])));
+	const panel = $derived(Object.fromEntries(SECTIONS.map((s, i) => [s, { id: `${tabsId}-panel-${i}`, 'aria-labelledby': `${tabsId}-tab-${i}`, role: 'tabpanel', hidden: section !== s }])));
 	const shared = $derived({ data, svc, locked, saving, write, run, notify, reload: load });
 </script>
 

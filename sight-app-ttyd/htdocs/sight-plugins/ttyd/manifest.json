@@ -1,10 +1,10 @@
 {
 	"id": "ttyd",
 	"sdk": 1,
-	"version": "1.0.0+97365f51",
+	"version": "1.0.0+346086cb",
 	"path": "/ttyd",
 	"title": "Terminal",
-	"description": "Open a command line on the router in a browser tab.",
+	"description": "Open a secure web terminal to the router shell right in your browser.",
 	"icon": "terminal",
 	"group": "tools",
 	"package": "sight-app-ttyd",

@@ -5,10 +5,17 @@
 	import { modeLabel, outboundName, siteLabel, resourceLabel, diagnosisText, listText, nodesText } from './labels.js';
 
 	/* 顶部紧凑状态栏：开关、当前主节点与分流模式、sing-box 版本、连通性快捷检测；
-	   代理开着但 sing-box 没在运行时给出启动失败诊断，当前模式缺规则库时提醒下载。 */
-	let { data, svc, locked = false, write, resources, onshowlog } = $props();
-	let alive = true;
+	   代理开着但 sing-box 没在运行时给出启动失败诊断与一键重启，当前模式缺规则库时提醒下载。 */
+	let { data, svc, locked = false, write, run, reload, resources, onshowlog } = $props();
+	let alive = true, restarting = $state(false);
 	onDestroy(() => { alive = false; });
+
+	async function restart() {
+		if (!run || locked || restarting) return;
+		restarting = true;
+		await run(() => svc.restart(), { success: t('HomeProxy restarted.') });
+		if (alive) { restarting = false; await reload?.(); }
+	}
 
 	const isCustom = $derived(data.mode === 'custom');
 	const mainNode = $derived(data.nodes.find(n => n.id === data.mainNode) || null);
@@ -88,7 +95,10 @@
 </Card>
 {#if diagnosis}
 	<Callout tone="danger" data-hp-diagnosis={diagnosis.reason} message={diagnosisText(diagnosis)}>
-		<Button size="compact" onclick={() => onshowlog?.(diagnosis.log)}>{diagnosis.log === 'syslog' ? t('Open system log') : t('View log')}</Button>
+		<span class="diag-actions">
+			{#if run}<Button size="compact" disabled={locked || restarting} onclick={restart}>{restarting ? t('Restarting…') : t('Restart')}</Button>{/if}
+			<Button size="compact" onclick={() => onshowlog?.(diagnosis.log)}>{diagnosis.log === 'syslog' ? t('Open system log') : t('View log')}</Button>
+		</span>
 	</Callout>
 {/if}
 {#if missing.length}
@@ -108,6 +118,7 @@
 	.controls { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; }
 	.checks { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
 	.check { display: inline-flex; align-items: center; gap: var(--sp-2); }
+	.diag-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
 	.sep { width: 1px; height: 1.5rem; background: var(--border-subtle); }
 	@container (max-width: 44rem) {
 		.controls { width: 100%; justify-content: space-between; padding-top: var(--sp-3); border-top: 1px solid var(--border-subtle); }

@@ -1,7 +1,7 @@
 {
 	"id": "docker",
 	"title": "Docker",
-	"description": "Run and manage containers, Compose projects, images, networks and volumes on the router.",
+	"description": "Run and manage containers, Compose projects, images, networks and volumes.",
 	"icon": "container",
 	"group": "applications",
 	"version": "1.7.1",

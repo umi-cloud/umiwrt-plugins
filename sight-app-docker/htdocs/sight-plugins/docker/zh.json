@@ -472,7 +472,7 @@
 	"Start the Compose projects": "启动 Compose 项目",
 	"Applying changes to %d containers…": "正在修改 %d 个容器…",
 	"Applied the changes to %d containers.": "已修改 %d 个容器。",
-	"Run and manage containers, Compose projects, images, networks and volumes on the router.": "在路由器上运行和管理容器、Compose 项目、镜像、网络与卷。",
+	"Run and manage containers, Compose projects, images, networks and volumes.": "在路由器上运行和管理容器、Compose 项目、镜像、网络与数据卷。",
 	"No image tags to check": "没有可检查更新的镜像标签",
 	"Container log usage could not be read: %s": "无法读取容器日志占用：%s",
 	"Space": "空间",

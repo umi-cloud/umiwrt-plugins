@@ -32,8 +32,6 @@ if (tun_name) {
 	push(input ,`iifname ${tun_name} counter accept comment "!${cfgname}: accept tun input"`);
 }
 
-if (!isEmpty(forward))
-	writefile(RUN_DIR + '/fw4_forward.nft', join('\n', forward) + '\n');
-
-if (!isEmpty(input))
-	writefile(RUN_DIR + '/fw4_input.nft', join('\n', input) + '\n');
+/* 始终写出两个 include 文件：非 TUN 模式置空，避免 fw4 报 unreachable 告警并清除旧 TUN 规则 */
+writefile(RUN_DIR + '/fw4_forward.nft', isEmpty(forward) ? '' : join('\n', forward) + '\n');
+writefile(RUN_DIR + '/fw4_input.nft', isEmpty(input) ? '' : join('\n', input) + '\n');

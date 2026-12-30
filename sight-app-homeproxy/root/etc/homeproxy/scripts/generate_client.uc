@@ -7,7 +7,7 @@
 
 'use strict';
 
-import { open, readfile, rename, unlink } from 'fs';
+import { open, popen, readfile, rename, unlink } from 'fs';
 import { isnan } from 'math';
 import { connect } from 'ubus';
 import { cursor } from 'uci';
@@ -395,6 +395,38 @@ function get_ruleset(cfg) {
 
 const config = {};
 
+/* sing-box 1.14+ 启用新语法（http_clients、evaluate/match_response、store_dns 等）；低版本保持 1.12/1.13 写法 */
+function is_singbox_1_14() {
+	const p = popen('/usr/bin/sing-box version -n 2>/dev/null', 'r');
+	const ver = p ? trim(p.read('line') || '') : '';
+	p?.close();
+	const m = match(ver, /^(\d+)\.(\d+)/);
+	return m ? (+m[1] > 1 || (+m[1] === 1 && +m[2] >= 14)) : false;
+}
+const singbox_1_14 = is_singbox_1_14();
+const http_client_tags = {};
+function attach_ruleset_detour(spec, detour) {
+	if (spec.type !== 'remote')
+		return spec;
+	if (!singbox_1_14) {
+		if (!isEmpty(detour))
+			spec.download_detour = detour;
+		return spec;
+	}
+	let resolved_detour = !isEmpty(detour) ? detour : config.route?.final;
+	/* sing-box 1.14+ 拒绝 detour 指向无额外选项的 direct 出站，此时使用直连 http_client */
+	if (resolved_detour === 'direct-out' && isEmpty(self_mark))
+		resolved_detour = null;
+	const tag = resolved_detour ? ('http-' + resolved_detour) : 'http-direct';
+	if (!http_client_tags[tag]) {
+		http_client_tags[tag] = true;
+		config.http_clients ??= [];
+		push(config.http_clients, resolved_detour ? { tag, detour: resolved_detour } : { tag });
+	}
+	spec.http_client = tag;
+	return spec;
+}
+
 /* Log */
 config.log = {
 	disabled: false,
@@ -468,7 +500,7 @@ if (!isEmpty(main_node)) {
 			tag: 'china-dns',
 			domain_resolver: {
 				server: 'default-dns',
-				strategy: 'prefer_ipv6'
+				strategy: (ipv6_support !== '1') ? 'ipv4_only' : 'prefer_ipv6'
 			},
 			detour: self_mark ? 'direct-out' : null,
 			...parse_dnsserver(china_dns_server)
@@ -481,28 +513,51 @@ if (!isEmpty(main_node)) {
 				server: 'main-dns'
 			});
 
-		push(config.dns.rules, {
-			rule_set: 'geosite-cn',
-			action: 'route',
-			server: 'china-dns',
-			strategy: 'prefer_ipv6'
-		});
-		push(config.dns.rules, {
-			type: 'logical',
-			mode: 'and',
-			rules: [
-				{
-					rule_set: 'geosite-noncn',
-					invert: true
-				},
-				{
-					rule_set: 'geoip-cn'
-				}
-			],
-			action: 'route',
-			server: 'china-dns',
-			strategy: 'prefer_ipv6'
-		});
+		if (singbox_1_14) {
+			/* sing-box 1.14+ 弃用 DNS 规则 strategy 与隐式 geoip 地址过滤，改用 evaluate + match_response */
+			push(config.dns.rules, {
+				rule_set: 'geosite-cn',
+				action: 'route',
+				server: 'china-dns'
+			});
+			push(config.dns.rules, {
+				rule_set: 'geosite-noncn',
+				action: 'route',
+				server: 'main-dns'
+			});
+			push(config.dns.rules, {
+				action: 'evaluate',
+				server: 'china-dns'
+			});
+			push(config.dns.rules, {
+				match_response: true,
+				rule_set: 'geoip-cn',
+				action: 'respond'
+			});
+		} else {
+			push(config.dns.rules, {
+				rule_set: 'geosite-cn',
+				action: 'route',
+				server: 'china-dns',
+				strategy: 'prefer_ipv6'
+			});
+			push(config.dns.rules, {
+				type: 'logical',
+				mode: 'and',
+				rules: [
+					{
+						rule_set: 'geosite-noncn',
+						invert: true
+					},
+					{
+						rule_set: 'geoip-cn'
+					}
+				],
+				action: 'route',
+				server: 'china-dns',
+				strategy: 'prefer_ipv6'
+			});
+		}
 	}
 } else if (!isEmpty(default_outbound)) {
 	/* DNS servers */
@@ -561,11 +616,11 @@ if (!isEmpty(main_node)) {
 			user: cfg.user,
 			rule_set: get_ruleset(cfg.rule_set),
 			rule_set_ip_cidr_match_source: strToBool(cfg.rule_set_ip_cidr_match_source),
-			rule_set_ip_cidr_accept_empty: strToBool(cfg.rule_set_ip_cidr_accept_empty),
+			rule_set_ip_cidr_accept_empty: !singbox_1_14 ? strToBool(cfg.rule_set_ip_cidr_accept_empty) : null,
 			invert: strToBool(cfg.invert),
 			action: cfg.action,
 			server: get_resolver(cfg.server),
-			strategy: cfg.domain_strategy,
+			strategy: !singbox_1_14 ? cfg.domain_strategy : null,
 			disable_cache: strToBool(cfg.dns_disable_cache),
 			rewrite_ttl: strToInt(cfg.rewrite_ttl),
 			client_subnet: cfg.client_subnet,
@@ -820,7 +875,6 @@ config.route = {
 if (!isEmpty(main_node)) {
 	/* Avoid DNS loop */
 	config.route.default_domain_resolver = {
-		action: 'route',
 		server: (routing_mode === 'bypass_mainland_china') ? 'china-dns' : 'default-dns',
 		strategy: (ipv6_support !== '1') ? 'prefer_ipv4' : null
 	};
@@ -869,34 +923,30 @@ if (!isEmpty(main_node)) {
 		});
 
 	if (routing_mode === 'bypass_mainland_china') {
-		push(config.route.rule_set, {
+		push(config.route.rule_set, attach_ruleset_detour({
 			type: 'remote',
 			tag: 'geoip-cn',
 			format: 'binary',
-			url: 'https://fastly.jsdelivr.net/gh/1715173329/IPCIDR-CHINA@rule-set/cn.srs',
-			download_detour: 'main-out'
-		});
-		push(config.route.rule_set, {
+			url: 'https://fastly.jsdelivr.net/gh/1715173329/IPCIDR-CHINA@rule-set/cn.srs'
+		}, 'main-out'));
+		push(config.route.rule_set, attach_ruleset_detour({
 			type: 'remote',
 			tag: 'geosite-cn',
 			format: 'binary',
-			url: 'https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-geolocation-cn.srs',
-			download_detour: 'main-out'
-		});
-		push(config.route.rule_set, {
+			url: 'https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-geolocation-cn.srs'
+		}, 'main-out'));
+		push(config.route.rule_set, attach_ruleset_detour({
 			type: 'remote',
 			tag: 'geosite-noncn',
 			format: 'binary',
-			url: 'https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-geolocation-!cn.srs',
-			download_detour: 'main-out'
-		});
+			url: 'https://fastly.jsdelivr.net/gh/1715173329/sing-geosite@rule-set-unstable/geosite-geolocation-!cn.srs'
+		}, 'main-out'));
 	}
 
 	if (isEmpty(config.route.rule_set))
 		config.route.rule_set = null;
 } else if (!isEmpty(default_outbound)) {
 	config.route.default_domain_resolver = {
-		action: 'resolve',
 		server: get_resolver(default_outbound_dns)
 	};
 
@@ -959,15 +1009,14 @@ if (!isEmpty(main_node)) {
 		if (cfg.enabled !== '1')
 			return null;
 
-		push(config.route.rule_set, {
+		push(config.route.rule_set, attach_ruleset_detour({
 			type: cfg.type,
 			tag: 'cfg-' + cfg['.name'] + '-rule',
 			format: cfg.format,
 			path: cfg.path,
 			url: cfg.url,
-			download_detour: get_outbound(cfg.outbound),
 			update_interval: cfg.update_interval
-		});
+		}, get_outbound(cfg.outbound)));
 	});
 }
 /* Routing rules end */
@@ -978,8 +1027,9 @@ if (routing_mode in ['bypass_mainland_china', 'custom']) {
 		cache_file: {
 			enabled: true,
 			path: RUN_DIR + '/cache.db',
-			store_rdrc: strToBool(cache_file_store_rdrc),
-			rdrc_timeout: strToTime(cache_file_rdrc_timeout),
+			store_rdrc: !singbox_1_14 ? strToBool(cache_file_store_rdrc) : null,
+			rdrc_timeout: !singbox_1_14 ? strToTime(cache_file_rdrc_timeout) : null,
+			store_dns: singbox_1_14 ? strToBool(cache_file_store_rdrc) : null,
 		}
 	};
 }

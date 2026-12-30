@@ -72,7 +72,7 @@
 	"Unknown": "未知",
 	"Entries for example.com are factory samples and do nothing. Edit them to use your own domain, or delete them.": "example.com 的条目是出厂示例，不会生效。请改成自己的域名，或删除它们。",
 	"DDNS": "DDNS",
-	"Keep domain names pointing at your changing public address.": "让域名始终指向变化的公网地址。",
+	"Automatically update domain records whenever your public IP address changes.": "公网 IP 变化时自动更新域名解析记录，便于远程访问。",
 	"Enabled": "启用",
 	"IP source": "IP 来源",
 	"Network": "网络",

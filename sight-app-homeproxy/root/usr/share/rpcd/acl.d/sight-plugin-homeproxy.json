@@ -44,6 +44,14 @@
 			]
 		},
 		"write": {
+			"file": {
+				"/tmp/sing-box-upload": [
+					"write"
+				]
+			},
+			"cgi-io": [
+				"upload"
+			],
 			"ubus": {
 				"sight": [
 					"setInitAction"

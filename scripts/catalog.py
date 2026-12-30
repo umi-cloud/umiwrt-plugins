@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """生成应用市场目录 catalog.json：取各插件已构建页面的 manifest.json 与中文词典，只留展示所需字段。
-用法：catalog.py <插件仓库> <输出文件>；标准输出打印插件接口版本（SDK_VERSION），用作发布目录名。"""
+用法：catalog.py <插件仓库> <输出文件>；同时校验所有插件声明的接口主版本一致。"""
 import json
 import pathlib
 import sys

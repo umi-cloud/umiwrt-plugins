@@ -12,7 +12,7 @@
 
 'use strict';
 
-import { access, lsdir, lstat, mkdir, popen, readfile, rename, rmdir, unlink, writefile } from 'fs';
+import { access, glob, lsdir, lstat, mkdir, popen, readfile, rename, rmdir, unlink, writefile } from 'fs';
 import * as socket from 'socket';
 import { connect } from 'ubus';
 import { cursor } from 'uci';
@@ -29,12 +29,14 @@ const LOG_TYPES = ['homeproxy', 'sing-box-c'];
 const UDP_TYPES = ['hysteria', 'hysteria2', 'tuic', 'wireguard'];
 const LATENCY_MAX_NODES = 128, LATENCY_TIMEOUT = 3000;
 
-/* sing-box 核心的检查与更新：apk 联网可能超过 rpcd 调用超时，交给后台任务，页面轮询 core_task */
+/* sing-box 核心的检查与更新：支持 GitHub 二进制在线更新、本地二进制上传、回滚与 apk 包更新 */
 const CORE_DIR = '/var/run/sight-homeproxy';
-const CORE_TASK = CORE_DIR + '/core.json', CORE_LOG = CORE_DIR + '/core.log', CORE_LOCK = CORE_DIR + '/start.lock';
+const CORE_TASK = CORE_DIR + '/core.json', CORE_LOG = CORE_DIR + '/core.log', CORE_LOCK = CORE_DIR + '/start.lock', CORE_BACKUP = CORE_DIR + '/sing-box.bak';
 const CORE_RUNNER = '/usr/libexec/sight-homeproxy-core';
 const CORE_TAG = 'sight-homeproxy-core';
-const CORE_OUTPUT_LIMIT = 8192;
+const CORE_OUTPUT_LIMIT = 16384;
+const MIRROR_RE = /^https:\/\/[A-Za-z0-9._:\/-]+$/;
+const VERSION_RE = /^v?[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9]+)*$/;
 /* 订阅更新：脚本联网拉取、改配置并重启服务，可能超过 rpcd 调用超时，同样放到后台；结果由脚本写入 subscription_status.json */
 const SUB_SCRIPT = `${HP_DIR}/scripts/update_subscriptions.uc`;
 const SUB_PID = CORE_DIR + '/subscription.pid', SUB_STARTED = CORE_DIR + '/subscription.started', SUB_LOG = CORE_DIR + '/subscription.log', SUB_LOCK = CORE_DIR + '/subscription.lock';
@@ -50,7 +52,8 @@ const ERROR_LINES = 5;
 const CLK_TCK = 100;
 
 function has_kernel_module(kmod) {
-	return (system(sprintf('[ -e "/lib/modules/$(uname -r)"/%s ]', shellquote(kmod))) === 0);
+	const mod = replace(kmod, /\.ko$/, '');
+	return !!(access(`/sys/module/${mod}`) || length(glob(`/lib/modules/*/${kmod}*`)) > 0);
 }
 
 /* 逐行读取命令输出 */
@@ -61,6 +64,32 @@ function each_line(cmd, fn) {
 	for (let line = fd.read('line'); length(line); line = fd.read('line'))
 		fn(rtrim(line, '\n'));
 	fd.close();
+}
+
+function detect_singbox_arch() {
+	let m = '';
+	each_line('uname -m 2>/dev/null', (line) => { if (!m) m = trim(line); });
+	const map = {
+		aarch64: 'arm64', arm64: 'arm64',
+		x86_64: 'amd64', amd64: 'amd64',
+		armv7l: 'armv7', armv6l: 'armv6',
+		i386: '386', i686: '386',
+		riscv64: 'riscv64', loongarch64: 'loong64', mips64el: 'mips64le', mipsel: 'mipsle',
+	};
+	return map[m] || '';
+}
+
+const SINGBOX_ARCH = detect_singbox_arch();
+
+function read_bin_version(path) {
+	if (!access(path, 'x')) return '';
+	let ver = '';
+	each_line(`${shellquote(path)} version 2>/dev/null`, (raw) => {
+		if (ver) return;
+		const m = match(trim(raw), /^sing-box version (.*)$/);
+		if (m) ver = m[1];
+	});
+	return ver;
 }
 
 /* 先写临时文件再改名，读取方不会看到写了一半的内容 */
@@ -383,35 +412,60 @@ const methods = {
 		}
 	},
 
-	/* 最近一次核心检查或更新的结果与输出；supported 为 false 表示设备不用 apk，页面不提供更新 */
+	/* 最近一次核心检查、二进制更新或回滚的结果与输出 */
 	core_task: {
 		call: function() {
 			const t = core_task_state();
 			let output = t ? (readfile(CORE_LOG) || '') : '';
 			if (length(output) > CORE_OUTPUT_LIMIT)
 				output = substr(output, length(output) - CORE_OUTPUT_LIMIT);
-			return { supported: !!access('/usr/bin/apk'), task: t, output };
+			const has_apk = !!access('/usr/bin/apk');
+			const has_backup = !!access(CORE_BACKUP, 'x');
+			return {
+				supported: !!(SINGBOX_ARCH || has_apk),
+				has_apk,
+				arch: SINGBOX_ARCH,
+				has_backup,
+				backup_version: has_backup ? read_bin_version(CORE_BACKUP) : '',
+				current_version: read_bin_version('/usr/bin/sing-box'),
+				task: t,
+				output,
+			};
 		}
 	},
 
-	/* 开始检查（check）或更新（upgrade）sing-box；已有任务在进行时不另起，返回进行中的任务并标 started: false */
+	/* 开始检查（check）、更新（upgrade）、安装已上传二进制（install_upload）或回滚（rollback）sing-box */
 	core_start: {
-		args: { action: 'action' },
+		args: { action: 'action', source: 'source', mirror: 'mirror', version: 'version' },
 		call: function(req) {
 			const action = req.args?.action;
-			if (!(action in ['check', 'upgrade']))
+			if (!(action in ['check', 'upgrade', 'install_upload', 'rollback']))
 				return fail(req, STATUS.INVALID_ARGUMENT);
-			if (!access('/usr/bin/apk'))
+			const source = req.args?.source || 'binary';
+			if (!(source in ['binary', 'apk']))
+				return fail(req, STATUS.INVALID_ARGUMENT);
+			const mirror = type(req.args?.mirror) == 'string' ? trim(req.args.mirror) : '';
+			if (mirror && (length(mirror) > 200 || !match(mirror, MIRROR_RE)))
+				return fail(req, STATUS.INVALID_ARGUMENT);
+			const ver = type(req.args?.version) == 'string' ? trim(req.args.version) : '';
+			if (ver && (length(ver) > 40 || !match(ver, VERSION_RE)))
+				return fail(req, STATUS.INVALID_ARGUMENT);
+
+			if (source == 'apk' && (action == 'check' || action == 'upgrade') && !access('/usr/bin/apk'))
+				return fail(req, STATUS.NOT_SUPPORTED);
+			if (source == 'binary' && (action == 'check' || action == 'upgrade') && !SINGBOX_ARCH)
 				return fail(req, STATUS.NOT_SUPPORTED);
 
 			if (!acquire_lock(CORE_LOCK, () => core_task_state()?.state === 'running'))
 				return { task: core_task_state(), started: false };
-			const t = { action, state: 'running', started: time() };
+			const eff_source = (action == 'install_upload' || action == 'rollback') ? 'binary' : source;
+			const t = { action, source: eff_source, state: 'running', started: time() };
 			let ok = false;
 			try {
 				write_json(CORE_TASK, t);
 				writefile(CORE_LOG, '');
-				system(`${CORE_RUNNER} ${action} ${t.started} </dev/null >>${CORE_LOG} 2>&1 &`);
+				const cmd = `${CORE_RUNNER} ${shellquote(action)} ${t.started} ${shellquote(eff_source)} ${shellquote(mirror)} ${shellquote(ver)} </dev/null >>${CORE_LOG} 2>&1 &`;
+				system(cmd);
 				ok = true;
 			} catch (e) {
 			}

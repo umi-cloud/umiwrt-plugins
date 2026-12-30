@@ -1,6 +1,6 @@
 {
 	"Ad blocking": "广告过滤",
-	"Block ads and trackers for every device on your network using DNS block-lists.": "用 DNS 拦截列表为局域网内所有设备屏蔽广告和跟踪。",
+	"Block ads and trackers network-wide using DNS block-lists.": "通过 DNS 拦截规则屏蔽全网设备的广告与跟踪域名。",
 	"Blocking %d domains": "正在拦截 %d 个域名",
 	"Off": "已关闭",
 	"Not blocking": "未在拦截",

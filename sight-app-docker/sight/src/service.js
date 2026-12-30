@@ -19,7 +19,7 @@ import { networksOf, volumesOf, lanOf, buildNetwork } from './resources.js';
 import { settingsOf, settingsPlan } from './settings.js';
 import { storageOf, diskChoices, mountTargetFor, migrationNetworks } from './storage.js';
 
-/* 启动项操作走宿主自带的 sight 对象（sight-ui ≥ 0.4.0，包依赖已约束） */
+/* 启动项操作走宿主自带的 sight 对象（sight ≥ 0.4.0，包依赖已约束） */
 async function initAction(client, name, action) {
 	const r = await client.call('sight', 'setInitAction', { name, action });
 	if (r?.error || r?.result === false) throw new Error(r?.error || 'Could not update the Docker service');
@@ -278,7 +278,7 @@ export function createDocker(client, uci) {
 				volumes: (volumes?.Volumes || []).filter(v => (v.Driver || 'local') === 'local').map(v => ({ name: v.Name, labels: v.Labels || {} })), containers: items, projects };
 			return { task: (await sight('migrate_start', plan)).task, skipped };
 		},
-		/** 宿主的存储信息（sight-ui 0.6.0 起有 sight.storage）；没有时返回 null，页面不显示数据盘建议 */
+		/** 宿主的存储信息（sight 0.6.0 起有 sight.storage）；没有时返回 null，页面不显示数据盘建议 */
 		async loadDisks() {
 			const r = await probe(client, 'sight.storage', 'list').catch(() => null);
 			return r ? diskChoices(r) : null;

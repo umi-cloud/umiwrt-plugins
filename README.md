@@ -1,6 +1,6 @@
 # umiwrt-plugins
 
-UmiWrt 自维护的应用 feed。每个目录是一个 OpenWrt 包，连同它在 [Sight](https://github.com/umi-cloud/sight-ui) 里的页面一起维护；许可证以各目录内的 LICENSE 为准。
+UmiWrt 自维护的应用 feed。每个目录是一个 OpenWrt 包，连同它在 [Sight](https://github.com/umi-cloud/sight) 里的页面一起维护；许可证以各目录内的 LICENSE 为准。
 
 | 目录 | 内容 | 上游与基线 |
 |------|------|------------|
@@ -25,15 +25,16 @@ echo "src-git umiwrt_plugins https://github.com/umi-cloud/umiwrt-plugins.git" >>
 
 ## 应用源
 
-Sight 的应用市场从这里安装插件。推送到 `master` 后 CI（`.github/workflows/publish.yml`）在 ImmortalWrt SDK 镜像里编出全部应用包与附带依赖包（`sing-box`），生成签名索引与 `catalog.json`，发布到 gh-pages：
+Sight 的应用市场从自建源安装插件。推送到 `master` 后 CI（`.github/workflows/publish.yml`）在 ImmortalWrt SDK 镜像里编出全部应用包与附带依赖包（`sing-box`），生成签名索引 `packages.adb` 与多语言目录 `catalog.json`（含中英文名称、简介与图标），发布到 `gh-pages` 并在配置 `REPO_SSH_KEY` 后自动同步到自建源固定路径：
 
 ```
-https://umi-cloud.github.io/umiwrt-plugins/sdk<N>/packages.adb
+https://repo.chinac.net/apps/packages.adb
 ```
 
-- `<N>` 是插件清单里的接口版本（sight-ui 的 `SDK_VERSION`），所有插件必须一致；旧目录保留给未升级的设备。
-- 签名私钥放在仓库 Secrets 的 `SIGHT_APPS_SIGN_KEY`，公钥随 sight-ui 装到设备 `/etc/apk/keys/sight-apps.pem`。
+- 应用源使用固定路径 `/apps/`，不再按 `SDK_VERSION` 变更目录名；构建时 `catalog.py` 仍校验全部插件的 `sdk` 版本一致，宿主与插件的最低版本兼容性通过 `manifest.json` 与 `EXTRA_DEPENDS` 约束。
+- 签名私钥放在仓库 Secrets 的 `SIGHT_APPS_SIGN_KEY`，公钥随 `sight` 装到设备 `/etc/apk/keys/sight-apps.pem`。
 - 发新版本要提高包的 `PKG_VERSION` 或 `PKG_RELEASE`，设备上才会出现「有更新」。
+- 本机手动同步到自建源：`./scripts/sync-repo.sh`（默认拉取 `origin/gh-pages`，也可传入本地 `build-repo.sh` 输出目录）。
 - 本地生成测试源：`SIGN_KEY="$(cat 私钥.pem)" docker run --rm -e SIGN_KEY -v $PWD:/src:ro -v /tmp/repo:/out immortalwrt/sdk:x86-64-openwrt-25.12 sh /src/scripts/build-repo.sh /src /out`（`/tmp/repo` 需对容器内 uid 1000 可写）。
 
 ## 包的结构
@@ -48,22 +49,22 @@ sight-app-<id>/
   htdocs/sight-plugins/<id>/     页面构建产物，提交入库
 ```
 
-页面与 Sight 共用运行时和组件，约定见 sight-ui 的 `docs/plugins.md`。
+页面与 Sight 共用运行时和组件，约定见 sight 的 `docs/plugins.md`。
 
 打包约定：
 
 - 不依赖 LuCI（`luci-base`、`luci-app-*`）。需要的 LuCI 后端移植进本包，保留原版权与许可声明，`PKG_LICENSE` 列出全部许可证；`LICENSE` 放在包目录。
-- rpcd 对象一律叫 `sight.<id>`（子对象 `sight.<id>.<x>`），失败用 ubus 状态码，公共辅助从宿主的 `sight.rpc` 引用，约定见 sight-ui 的 `docs/rpc.md`；启动项操作调宿主的 `sight.setInitAction`，包里用 `EXTRA_DEPENDS:=sight-ui (>=0.15.0)` 约束宿主版本。
+- rpcd 对象一律叫 `sight.<id>`（子对象 `sight.<id>.<x>`），失败用 ubus 状态码，公共辅助从宿主的 `sight.rpc` 引用，约定见 sight 的 `docs/rpc.md`；启动项操作调宿主的 `sight.setInitAction`，包里用 `EXTRA_DEPENDS:=sight (>=0.16.0)` 约束宿主版本。
 - 与提供同名 rpcd 对象的 LuCI 包用 `CONFLICTS` 互斥，不写 `PROVIDES luci-app-*`（会连带选中 LuCI 翻译包）。
 - `postinst`、`postrm` 都重载 rpcd，装卸后接口与权限即时生效或撤下。
 - 不移植把参数直接拼进 shell 的方法；需要执行命令时用参数数组。
 
 ## 开发
 
-以下命令里 `SIGHT_UI` 指向 `umi-cloud/sight-ui` 仓库的本地检出。
+以下命令里 `SIGHT_UI` 指向 `umi-cloud/sight` 仓库的本地检出。
 
 ```sh
-# 构建页面（必须用 sight-ui 的工具，保证与宿主同一版本的 Svelte）
+# 构建页面（必须用 sight 的工具，保证与宿主同一版本的 Svelte）
 cd $SIGHT_UI && PLUGIN_DIR=/path/to/umiwrt-plugins/sight-app-homeproxy docker compose run --rm plugin-build
 
 # 单元测试
@@ -73,7 +74,7 @@ cd sight-app-homeproxy && node --import $SIGHT_UI/scripts/sdk-register.mjs --tes
 SIGHT_UI=$SIGHT_UI LUCI_URL=http://127.0.0.1:8143 CONTAINER=<容器名> node sight/scripts/flow-check.mjs
 ```
 
-改了 `sight/` 下的源码后要重新构建并提交 `htdocs/sight-plugins/`。sight-ui 递增 `SDK_VERSION` 后，所有页面都要重新构建。
+改了 `sight/` 下的源码后要重新构建并提交 `htdocs/sight-plugins/`。sight 递增 `SDK_VERSION` 后，所有页面都要重新构建。
 
 ## 跟进上游
 

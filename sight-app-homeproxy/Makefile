@@ -7,7 +7,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=sight-app-homeproxy
-PKG_VERSION:=1.7.0
+PKG_VERSION:=1.8.0
 PKG_RELEASE:=1
 
 PKG_LICENSE:=GPL-2.0-only
@@ -21,12 +21,13 @@ define Package/sight-app-homeproxy
   SUBMENU:=Web Servers/Proxies
   TITLE:=HomeProxy (sing-box) for Sight
   PKGARCH:=all
-  # 共享模块 sight.rpc（ensure_run_dir / task_alive）要求 sight-ui >= 0.16.0，配置语法要求 sing-box >= 1.12.0
-  EXTRA_DEPENDS:=sight-ui (>=0.16.0), sing-box (>=1.12.0)
+  # 共享模块 sight.rpc（ensure_run_dir / task_alive）要求 sight >= 0.16.0，配置语法要求 sing-box >= 1.12.0
+  EXTRA_DEPENDS:=sight (>=0.16.0), sing-box (>=1.12.0)
   DEPENDS:= \
 	+sing-box \
 	+ca-bundle \
 	+firewall4 \
+	+ip-full \
 	+jsonfilter \
 	+kmod-nft-tproxy \
 	+ucode-mod-digest \
@@ -36,7 +37,7 @@ define Package/sight-app-homeproxy
 	+ucode-mod-socket \
 	+ucode-mod-ubus \
 	+ucode-mod-uci \
-	+sight-ui
+	+sight
   # 只声明互斥，不 PROVIDES luci-app-homeproxy：否则会连带选中 LuCI 的翻译包
   CONFLICTS:=luci-app-homeproxy
 endef

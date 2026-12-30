@@ -1,16 +1,33 @@
 <script>
 	import { onDestroy } from 'svelte';
-	import { t, errorText, createPoller, Card, Button, Badge, Feedback, LogView, Dialog, DescriptionList, Disclosure, fmtBytes } from '@sight/sdk';
+	import { t, errorText, createPoller, Card, Button, Badge, Feedback, LogView, Dialog, DescriptionList, Disclosure, ToggleGroup, Input, Field, fmtBytes } from '@sight/sdk';
 	import { CORE_FEATURES } from './constants.js';
+	import { isValidMirror } from './core.js';
 	import { localTime } from './format.js';
 	import { featureLabel, featureHint, durationText } from './labels.js';
 
-	/* 维护分区上半区（单卡紧凑整合）：sing-box 运行概览与重启、apk 检查与更新、默认折叠的编译特性网格（缺项时自动展开）。 */
+	/* 维护分区上半区：sing-box 运行概览与重启、二进制在线更新 / 本地上传 / 回滚（可选切回 apk）、默认折叠的编译特性网格。 */
 	let { data, svc, locked = false, run, notify, reload, active = false } = $props();
 	const POLL_MS = 2000;
+	const MIRROR_KEY = 'sight.homeproxy.mirror';
 	let alive = true, version = 0;
 	let status = $state(null), task = $state(null), error = $state('');
-	let confirmRestart = $state(false), confirmUpgrade = $state(false), restarting = $state(false);
+	let source = $state('binary');
+	let mirror = $state((() => { try { return localStorage.getItem(MIRROR_KEY) || ''; } catch { return ''; } })());
+	let mirrorError = $state('');
+	let uploading = $state(false);
+	let uploadInput = $state();
+	let confirmRestart = $state(false), confirmUpgrade = $state(false), confirmRollback = $state(false), restarting = $state(false);
+
+	function saveMirror(v) {
+		mirror = v;
+		mirrorError = '';
+		try {
+			const s = v.trim();
+			if (s) localStorage.setItem(MIRROR_KEY, s);
+			else localStorage.removeItem(MIRROR_KEY);
+		} catch { /* 忽略存储异常 */ }
+	}
 
 	async function load() {
 		const req = ++version;
@@ -20,7 +37,8 @@
 			if (!alive || req !== version) return;
 			const finished = task?.kind === 'running' && u.kind !== 'running';
 			status = s; task = u;
-			/* 更新完成后版本号与运行状态都变了：让页面重读 */
+			if (!u.arch && u.hasApk) source = 'apk';
+			/* 更新、上传安装或回滚完成后版本号与运行状态都变了：让页面重读 */
 			if (finished) await reload();
 		} catch (e) { if (alive && req === version) error = errorText(e); }
 	}
@@ -30,12 +48,38 @@
 	$effect(() => { if (active && task?.kind === 'running') poller.start(); else poller.stop(); });
 	onDestroy(() => { alive = false; version++; poller.stop(); });
 
-	async function start(action) {
+	const busyTask = $derived(locked || uploading || task?.kind === 'running');
+
+	async function start(action, extra = {}) {
+		if (source === 'binary' && (action === 'check' || action === 'upgrade') && !isValidMirror(mirror)) {
+			mirrorError = t('Mirror URL must start with https://');
+			return;
+		}
 		confirmUpgrade = false;
-		const r = await run(() => svc.startCoreTask(action));
+		confirmRollback = false;
+		const opts = (action === 'check' || action === 'upgrade')
+			? { source, ...(source === 'binary' ? { mirror: mirror.trim(), ...extra } : {}) }
+			: extra;
+		const r = await run(() => svc.startCoreTask(action, opts));
 		if (r.ok && r.value === false) notify({ tone: 'info', text: t('Another sing-box task is still running. Wait for it to finish.') });
 		if (alive) await load();
 	}
+
+	function chooseBinary() {
+		if (!busyTask) uploadInput?.click();
+	}
+	async function handleUpload(e) {
+		const file = e.currentTarget.files?.[0];
+		e.currentTarget.value = '';
+		if (!file || busyTask) return;
+		uploading = true;
+		try {
+			const r = await run(() => svc.uploadCoreBinary(file));
+			if (r.ok && r.value === false) notify({ tone: 'info', text: t('Another sing-box task is still running. Wait for it to finish.') });
+			if (alive) await load();
+		} finally { if (alive) uploading = false; }
+	}
+
 	async function restart() {
 		restarting = true;
 		await run(() => svc.restart(), { success: t('HomeProxy restarted.') });
@@ -48,15 +92,28 @@
 	$effect(() => { if (missingCount > 0) featuresOpen = true; });
 
 	const runText = () => !data.enabled ? t('Not running (proxy is off)') : status?.running ? t('Running') : t('Not running');
+	const runningText = u => ({
+		check: t('Checking for updates…'),
+		upgrade: t('Updating sing-box…'),
+		install_upload: t('Verifying and installing uploaded binary…'),
+		rollback: t('Rolling back sing-box…'),
+	}[u.action] || t('Updating sing-box…'));
+	const failedText = u => ({
+		check: t('Checking for updates failed.'),
+		upgrade: t('The update failed.'),
+		install_upload: t('Installing the uploaded binary failed.'),
+		rollback: t('Rollback failed.'),
+	}[u.action] || t('The update failed.'));
 	const updateText = u => ({
 		idle: t('Not checked yet.'),
-		running: u.action === 'upgrade' ? t('Updating sing-box…') : t('Checking for updates…'),
-		available: t('Version %s is available (installed: %s).', u.version, u.current),
+		running: runningText(u),
+		available: t('Version %s is available (installed: %s).', u.version, u.current || t('none')),
 		latest: t('Up to date (checked %s).', localTime(u.time ?? 0)),
 		upgraded: u.restartFailed ? t('Updated to %s, but HomeProxy failed to restart. Check the logs.', u.version) : u.restarted ? t('Updated to %s. HomeProxy was restarted to use it.', u.version) : t('Updated to %s. It is used the next time the proxy starts.', u.version),
-		failed: u.action === 'upgrade' ? t('The update failed.') : t('Checking for updates failed.'),
+		rolled_back: u.restartFailed ? t('Rolled back to %s, but HomeProxy failed to restart. Check the logs.', u.version) : u.restarted ? t('Rolled back to %s and restarted HomeProxy.', u.version) : t('Rolled back to %s.', u.version),
+		failed: failedText(u),
 	}[u.kind] + (u.stale ? ' ' + t('Some package sources could not be refreshed, so the result may be out of date.') : ''));
-	const updateTone = u => u.kind === 'failed' || u.restartFailed ? 'danger' : u.kind === 'available' || u.kind === 'upgraded' ? 'strong' : 'muted';
+	const updateTone = u => u.kind === 'failed' || u.restartFailed ? 'danger' : u.kind === 'available' || u.kind === 'upgraded' || u.kind === 'rolled_back' ? 'strong' : 'muted';
 </script>
 
 <Dialog open={confirmRestart} busy={restarting} title={t('Restart HomeProxy?')} confirmLabel={t('Restart')} cancelLabel={t('Cancel')}
@@ -65,8 +122,13 @@
 </Dialog>
 
 <Dialog open={confirmUpgrade} title={t('Update sing-box to %s?', task?.version ?? '')} confirmLabel={t('Update')} cancelLabel={t('Cancel')}
-	onconfirm={() => start('upgrade')} onclose={() => confirmUpgrade = false}>
-	{data.enabled ? t('The new version is downloaded and installed, then HomeProxy restarts. The proxy stops for a few seconds.') : t('The new version is downloaded and installed. It is used the next time the proxy is turned on.')}
+	onconfirm={() => start('upgrade', source === 'binary' ? { version: task?.version || '' } : {})} onclose={() => confirmUpgrade = false}>
+	{data.enabled ? t('The new version is downloaded and verified against your configuration before replacing /usr/bin/sing-box, then HomeProxy restarts.') : t('The new version is downloaded and verified before replacing /usr/bin/sing-box. It is used the next time the proxy is turned on.')}
+</Dialog>
+
+<Dialog open={confirmRollback} tone="danger" title={task?.backupVersion ? t('Roll back sing-box to %s?', task.backupVersion) : t('Roll back sing-box?')} confirmLabel={t('Roll back')} cancelLabel={t('Cancel')}
+	onconfirm={() => start('rollback')} onclose={() => confirmRollback = false}>
+	{t('Restores the previous /usr/bin/sing-box binary from the backup taken before the last update.')}
 </Dialog>
 
 <Card title="sing-box">
@@ -78,24 +140,49 @@
 			{ label: t('Running for'), value: status?.running && status.uptime != null ? durationText(status.uptime) : '-' },
 			{ label: t('Memory'), value: status?.running && status.memory ? fmtBytes(status.memory) : '-' },
 		]} />
-		<Button size="compact" disabled={locked || !data.enabled || task?.kind === 'running'} onclick={() => confirmRestart = true}>{restarting ? t('Restarting…') : t('Restart')}</Button>
+		<Button size="compact" disabled={busyTask || !data.enabled} onclick={() => confirmRestart = true}>{restarting ? t('Restarting…') : t('Restart')}</Button>
 	</div>
 
 	<div class="section">
 		{#if !task}<Feedback tone="loading" message={t('Loading…')} compact />
-		{:else if task.kind === 'unsupported'}<Feedback tone="info" message={t('This device does not use apk, so sing-box cannot be updated here.')} compact />
+		{:else if task.kind === 'unsupported'}<Feedback tone="info" message={t('This device architecture is not supported for sing-box updates.')} compact />
 		{:else}
+			<div class="source-bar">
+				{#if task.arch && task.hasApk}
+					<ToggleGroup label={t('Update method')} size="compact" bind:value={source} options={[
+						{ value: 'binary', label: t('Binary (GitHub)') },
+						{ value: 'apk', label: t('Package (apk)') },
+					]} />
+				{/if}
+				{#if source === 'binary'}
+					<div class="mirror-box">
+						<Field id="hp-core-mirror" label={t('Download mirror prefix (optional)')} error={mirrorError}>
+							<Input id="hp-core-mirror" size="compact" value={mirror} oninput={e => saveMirror(e.currentTarget.value)} placeholder="https://ghfast.top/" disabled={busyTask} spellcheck="false" autocomplete="off" aria-invalid={!!mirrorError} />
+						</Field>
+					</div>
+				{/if}
+			</div>
+
 			<div class="update-row" data-hp-core-update={task.kind}>
 				<div class="update-copy">
 					<span class={updateTone(task)}>{updateText(task)}</span>
-					<p class="hp-note">{t('Updates come from the device’s package sources. If the proxy stops working after an update, the reason is shown at the top of this page.')}</p>
+					<p class="hp-note">
+						{#if source === 'binary'}
+							{t('Downloads the official musl binary (%s) or installs an uploaded sing-box / .tar.gz file. Verified before replacement with automatic rollback on start failure.', task.arch || '-')}
+						{:else}
+							{t('Updates come from the device’s package sources. If the proxy stops working after an update, the reason is shown at the top of this page.')}
+						{/if}
+					</p>
 				</div>
 				<span class="hp-actions">
-					<Button size="compact" disabled={locked || task.kind === 'running'} onclick={() => start('check')}>{task.kind === 'running' && task.action === 'check' ? t('Checking…') : t('Check for updates')}</Button>
-					{#if task.kind === 'available'}<Button variant="primary" size="compact" disabled={locked} onclick={() => confirmUpgrade = true}>{t('Update to %s', task.version)}</Button>{/if}
+					<input bind:this={uploadInput} type="file" hidden onchange={handleUpload} data-hp-core-upload />
+					<Button size="compact" disabled={busyTask} onclick={() => start('check')}>{task.kind === 'running' && task.action === 'check' ? t('Checking…') : t('Check for updates')}</Button>
+					{#if task.kind === 'available' && task.source === source}<Button variant="primary" size="compact" disabled={busyTask} onclick={() => confirmUpgrade = true}>{t('Update to %s', task.version)}</Button>{/if}
+					<Button size="compact" variant="ghost" disabled={busyTask} onclick={chooseBinary}>{uploading ? t('Uploading…') : t('Upload binary…')}</Button>
+					{#if task.hasBackup}<Button size="compact" variant="ghost" disabled={busyTask} onclick={() => confirmRollback = true}>{task.backupVersion ? t('Roll back (%s)', task.backupVersion) : t('Roll back')}</Button>{/if}
 				</span>
 			</div>
-			{#if task.kind === 'failed' && task.output.trim()}<div class="out"><LogView text={task.output} label={t('Command output')} tail maxHeight="16rem" /></div>{/if}
+			{#if task.kind === 'failed' && task.output?.trim()}<div class="out"><LogView text={task.output} label={t('Command output')} tail maxHeight="16rem" /></div>{/if}
 		{/if}
 	</div>
 
@@ -126,13 +213,15 @@
 	@media (max-width: 600px) {
 		.core-box > :global(dl.dl[data-columns="4"]) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 	}
-	.section { margin: var(--sp-4) 0; padding-top: var(--sp-4); border-top: 1px solid var(--border-subtle); }
+	.section { margin: var(--sp-4) 0; padding-top: var(--sp-4); border-top: 1px solid var(--border-subtle); display: flex; flex-direction: column; gap: var(--sp-3); }
+	.source-bar { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--sp-3); flex-wrap: wrap; }
+	.mirror-box { flex: 1 1 16rem; max-width: 24rem; min-width: 0; }
 	.update-row { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-4); flex-wrap: wrap; }
 	.update-copy { display: flex; flex-direction: column; gap: var(--sp-1); min-width: 0; flex: 1 1 20rem; font-size: var(--fs-sm); }
 	.strong { font-weight: var(--fw-medium); color: var(--heading-color); }
 	.muted { color: var(--text-muted); }
 	.danger { color: var(--status-danger-text); }
-	.out { margin-top: var(--sp-3); }
+	.out { margin-top: var(--sp-1); }
 	.feature-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 19rem), 1fr)); gap: var(--sp-3); }
 	.feature-tile {
 		display: flex; flex-direction: column; gap: var(--sp-1); min-width: 0;

@@ -11,13 +11,13 @@ import { planRouting, planTraffic, leaveCustomNode, validateMainUrltest, planMai
 import { parseDomains, validDomains, changedLists, updateResult } from './resources.js';
 import { parsePing } from './latency.js';
 import { diagnose } from './diagnose.js';
-import { coreUpdateState } from './core.js';
+import { coreUpdateState, isValidMirror } from './core.js';
 import { planAccess, planDeviceRules } from './access.js';
 import { parseShareLink } from './sharelink.js';
 import { FILTER_MODES, nodesInUse, nodeInUse, planFilter, validateFilter, parseStatus } from './subscription.js';
 import { shapeCustom, planSettings, planTemplate, referrers, missingDeps, find, SECTION, DIRECT, BLOCK } from './routing.js';
 
-/* 启动项操作走宿主自带的 sight 对象（sight-ui ≥ 0.5.0，包依赖已约束） */
+/* 启动项操作走宿主自带的 sight 对象（sight ≥ 0.5.0，包依赖已约束） */
 async function initAction(client, name, action) {
 	const r = await client.call('sight', 'setInitAction', { name, action });
 	if (r?.error || r?.result === false) throw new Error(r?.error || 'Request failed');
@@ -363,10 +363,37 @@ export function createHomeProxy(client, uci) {
 		async clientStatus() { return await call('client_status') || { running: false }; },
 		/** @returns {Promise<ReturnType<typeof coreUpdateState>>} */
 		async readCoreTask() { return coreUpdateState(await call('core_task')); },
-		/** 开始检查（check）或更新（upgrade）；后台进行，之后用 readCoreTask 轮询。@returns {Promise<boolean>} 已有任务进行中时为 false */
-		async startCoreTask(action) {
-			if (!['check', 'upgrade'].includes(action)) throw new Error('Unknown action');
-			return (await call('core_start', { action }))?.started !== false;
+		/** 开始检查（check）、更新（upgrade）、安装已上传二进制（install_upload）或回滚（rollback）。@returns {Promise<boolean>} 已有任务进行中时为 false */
+		async startCoreTask(action, opts = {}) {
+			if (!['check', 'upgrade', 'install_upload', 'rollback'].includes(action)) throw new Error('Unknown action');
+			const params = { action };
+			if (opts.source) {
+				if (!['binary', 'apk'].includes(opts.source)) throw new Error('Invalid update source');
+				params.source = opts.source;
+			}
+			if (opts.mirror != null && String(opts.mirror).trim()) {
+				const m = String(opts.mirror).trim();
+				if (!isValidMirror(m)) throw new Error('Invalid mirror URL');
+				params.mirror = m;
+			}
+			if (opts.version != null && String(opts.version).trim()) {
+				params.version = String(opts.version).trim();
+			}
+			return (await call('core_start', params))?.started !== false;
+		},
+		/** 上传本地 sing-box 二进制或 .tar.gz 归档到 /tmp/sing-box-upload 并触发校验安装 */
+		async uploadCoreBinary(file, fetchImpl = globalThis.fetch) {
+			let sid = '';
+			try { sid = globalThis.sessionStorage?.getItem('sight.session') || ''; } catch { sid = ''; }
+			if (!sid) throw new Error('Sign in again before uploading a file.');
+			const form = new FormData();
+			form.append('sessionid', sid);
+			form.append('filename', '/tmp/sing-box-upload');
+			form.append('filemode', '0600');
+			form.append('filedata', file);
+			const res = await fetchImpl('/cgi-bin/cgi-upload', { method: 'POST', body: form });
+			if (!res.ok) throw Object.assign(new Error(res.status === 403 ? 'This account is not allowed to upload files.' : `HTTP ${res.status} ${res.statusText}`.trim()), { status: res.status });
+			return this.startCoreTask('install_upload');
 		},
 		/** 重启 HomeProxy（即时操作，代理中断几秒） */
 		async restart() {

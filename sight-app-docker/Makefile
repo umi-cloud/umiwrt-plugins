@@ -9,7 +9,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=sight-app-docker
 PKG_VERSION:=1.7.1
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 
 # root/usr/share/rpcd/ucode/sight.docker 与 root/usr/share/ucode/sight/docker_socket.uc 为 Apache-2.0
 PKG_LICENSE:=GPL-2.0-only Apache-2.0
@@ -23,9 +23,9 @@ define Package/sight-app-docker
   SUBMENU:=Web Servers/Proxies
   TITLE:=Docker page for Sight
   PKGARCH:=all
-  # 启动项由宿主的 sight 对象提供，挂载走 sight.storage，sight.rpc 新导出要求 sight-ui 0.16.0 及以上
-  EXTRA_DEPENDS:=sight-ui (>=0.16.0)
-  DEPENDS:=@(aarch64||arm||x86_64) +dockerd +docker +docker-compose +ttyd +rpcd +rpcd-mod-ucode +ucode-mod-fs +ucode-mod-socket +ucode-mod-uci +ucode-mod-ubus +ucode-mod-uloop +sight-ui
+  # 启动项由宿主的 sight 对象提供，挂载走 sight.storage，sight.rpc 新导出要求 sight 0.16.0 及以上
+  EXTRA_DEPENDS:=sight (>=0.16.0)
+  DEPENDS:=@(aarch64||arm||x86_64) +dockerd +docker +docker-compose +ttyd +rpcd +rpcd-mod-ucode +ucode-mod-fs +ucode-mod-socket +ucode-mod-uci +ucode-mod-ubus +ucode-mod-uloop +sight
 endef
 
 define Package/sight-app-docker/description

@@ -25,4 +25,9 @@ uci -q batch <<-EOF >"/dev/null"
 	commit firewall
 EOF
 
+mkdir -p "/var/run/homeproxy"
+[ -e "/var/run/homeproxy/fw4_forward.nft" ] || : > "/var/run/homeproxy/fw4_forward.nft"
+[ -e "/var/run/homeproxy/fw4_input.nft" ] || : > "/var/run/homeproxy/fw4_input.nft"
+[ -e "/var/run/homeproxy/fw4_post.nft" ] || : > "/var/run/homeproxy/fw4_post.nft"
+
 exit 0

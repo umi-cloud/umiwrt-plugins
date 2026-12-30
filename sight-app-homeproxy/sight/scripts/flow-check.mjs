@@ -1,31 +1,31 @@
 #!/usr/bin/env node
 /*
- * HomeProxy 的 Sight 页面真实流程验收，需在装有 HomeProxy 后端、sight-ui 与本插件页的专用容器运行。
+ * HomeProxy 的 Sight 页面真实流程验收，需在装有 HomeProxy 后端、sight 与本插件页的专用容器运行。
  *   1. rpcd 接口签名逐字比对（后端升级后如有变化需复核 src/service.js）
- *   2. ACL：页面所需权限只来自本包的 sight-plugin-homeproxy 组，仅有 sight-ui 组的账号不可用
+ *   2. ACL：页面所需权限只来自本包的 sight-plugin-homeproxy 组，仅有 sight 组的账号不可用
  *   3. 开关与主节点、延迟（TCP，UDP 节点改 ping）、导入分享链接与删除节点、手工添加/编辑节点（未管理选项保留）、分流/UDP/DNS、走代理的端口与 IPv6、自定义域名、设备名单与按设备设置、
  *      订阅与规则库、按订阅归组与删除、订阅过滤、立即更新与按订阅的更新结果、自定义分流（模板、出站/规则/规则集/DNS 增删改、排序、启停与引用保护，
  *      生成的配置经 generate_client.uc + sing-box check 校验）、连通性检查、启动失败诊断、sing-box 核心（运行状态、功能支持、重启、检查更新）、日志级别、日志跟随与清空
- * 会修改配置，结束时整份恢复 /etc/config/homeproxy。公共底座取自 sight-ui 工程：
- *   SIGHT_UI=/path/to/sight-ui LUCI_URL=http://127.0.0.1:8143 CONTAINER=<专用容器> node sight/scripts/flow-check.mjs
+ * 会修改配置，结束时整份恢复 /etc/config/homeproxy。公共底座取自 sight 工程：
+ *   SIGHT_UI=/path/to/sight LUCI_URL=http://127.0.0.1:8143 CONTAINER=<专用容器> node sight/scripts/flow-check.mjs
  */
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const SIGHT_UI = process.env.SIGHT_UI?.trim();
-if (!SIGHT_UI) { console.error('必须设置 SIGHT_UI，指向 sight-ui 工程目录。'); process.exit(2); }
+if (!SIGHT_UI) { console.error('必须设置 SIGHT_UI，指向 sight 工程目录。'); process.exit(2); }
 const { createFlow } = await import(pathToFileURL(resolve(SIGHT_UI, 'scripts/lib/plugin-flow.mjs')).href);
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const { check, section, sh, ubus, denied, contract, withAclUser, browser, finish } = await createFlow({ id: 'homeproxy', outDir: join(ROOT, '.visual-out/flow') });
 
 section('接口签名');
-contract('sight.homeproxy', { singbox_get_features: {}, connection_check: { site: 'String' }, resources_get_version: { type: 'String' }, resources_update: { type: 'String' }, log_clean: { type: 'String' }, acllist_read: { type: 'String' }, acllist_write: { type: 'String', content: 'String' }, node_latency: { nodes: 'Array' }, client_errors: {}, client_status: {}, core_task: {}, core_start: { action: 'String' }, subscription_start: {}, subscription_task: {} });
+contract('sight.homeproxy', { singbox_get_features: {}, connection_check: { site: 'String' }, resources_get_version: { type: 'String' }, resources_update: { type: 'String' }, log_clean: { type: 'String' }, acllist_read: { type: 'String' }, acllist_write: { type: 'String', content: 'String' }, node_latency: { nodes: 'Array' }, client_errors: {}, client_status: {}, core_task: {}, core_start: { action: 'String', source: 'String', mirror: 'String', version: 'String' }, subscription_start: {}, subscription_task: {} });
 
 section('ACL：权限来自本包');
-await withAclUser(['sight-ui'], async sid => {
-	check(denied(await ubus(sid, 'sight.homeproxy', 'singbox_get_features')) && denied(await ubus(sid, 'uci', 'get', { config: 'homeproxy' })), '只有 sight-ui 组的账号不能访问 HomeProxy');
+await withAclUser(['sight'], async sid => {
+	check(denied(await ubus(sid, 'sight.homeproxy', 'singbox_get_features')) && denied(await ubus(sid, 'uci', 'get', { config: 'homeproxy' })), '只有 sight 组的账号不能访问 HomeProxy');
 });
-await withAclUser(['sight-ui', 'sight-plugin-homeproxy'], async sid => {
+await withAclUser(['sight', 'sight-plugin-homeproxy'], async sid => {
 	for (const [o, m, p] of [['sight.homeproxy', 'singbox_get_features', {}], ['sight.homeproxy', 'acllist_read', { type: 'proxy_list' }], ['sight.homeproxy', 'node_latency', { nodes: [] }], ['sight.homeproxy', 'client_errors', {}], ['sight.homeproxy', 'client_status', {}], ['sight.homeproxy', 'core_task', {}], ['uci', 'get', { config: 'homeproxy' }]])
 		check((await ubus(sid, o, m, p))?.[0] === 0, `加上本包权限组后可调用 ${o}.${m}`);
 	const ping = params => ubus(sid, 'file', 'exec', { command: '/bin/ping', params });

@@ -1,10 +1,10 @@
 {
 	"id": "ddns",
 	"sdk": 1,
-	"version": "1.2.0+c1f47183",
+	"version": "1.2.0+c0e1b024",
 	"path": "/ddns",
 	"title": "DDNS",
-	"description": "Keep domain names pointing at your changing public address.",
+	"description": "Automatically update domain records whenever your public IP address changes.",
 	"icon": "dns",
 	"group": "applications",
 	"package": "sight-app-ddns",

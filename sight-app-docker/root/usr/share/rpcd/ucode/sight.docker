@@ -336,7 +336,7 @@ We include them here because they can be useful from the command line.
 */
 
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
-const IMAGE_ID_PATTERN = /^(?:sha256:[a-f0-9]{12,64}|[A-Za-z0-9][A-Za-z0-9_.:\/@-]{0,254})$/;
+const IMAGE_ID_PATTERN = /^(sha256:[a-f0-9]{12,64}|[A-Za-z0-9][A-Za-z0-9_.:\/@-]{0,254})$/;
 const bad_id = () => ({ code: 400, headers: {}, body: { message: 'Invalid identifier' } });
 function seg(val, pat) {
 	if (type(val) != 'string' || !match(val, pat) || index(val, '..') >= 0) return null;

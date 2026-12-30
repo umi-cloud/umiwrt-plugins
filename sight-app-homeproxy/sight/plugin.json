@@ -1,10 +1,10 @@
 {
 	"id": "homeproxy",
 	"title": "HomeProxy",
-	"description": "Route traffic through your proxy nodes and choose what goes direct.",
+	"description": "Manage proxy nodes, subscriptions and traffic routing rules powered by sing-box.",
 	"icon": "proxy",
 	"group": "applications",
-	"version": "1.7.0",
+	"version": "1.8.0",
 	"package": "sight-app-homeproxy",
 	"changes": {
 		"homeproxy": {

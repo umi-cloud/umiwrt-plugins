@@ -8,7 +8,7 @@
  */
 import { isHostname, isIPv4, isIPv6, probe, ignoreNotFound } from '@sight/sdk/lib';
 
-/* 启动项操作走宿主自带的 sight 对象（sight-ui ≥ 0.4.0，包依赖已约束） */
+/* 启动项操作走宿主自带的 sight 对象（sight ≥ 0.4.0，包依赖已约束） */
 async function initAction(client, name, action) {
 	const r = await client.call('sight', 'setInitAction', { name, action });
 	if (r?.error || r?.result === false) throw new Error(r?.error || 'Could not update the DDNS service');

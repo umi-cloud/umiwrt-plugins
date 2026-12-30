@@ -397,7 +397,7 @@
 			{#if task.kind === 'migrate' && migrateSkipped.length}<p class="muted" data-migrate-skipped>{t('Not moved because they were created from an image ID: %s', migrateSkipped.join(', '))}</p>{/if}</div></Card>{/if}
 
 		<div class="workspace-tabs"><Tabs id={tabsId} label={t('Docker')} items={tabs} bind:value={section} variant="underline" onchange={changeSection} /></div>
-		<div id={`${tabsId}-panel-0`} role="tabpanel" aria-labelledby={`${tabsId}-tab-0`} hidden={section !== 'containers'} tabindex="0">
+		<div id={`${tabsId}-panel-0`} role="tabpanel" aria-labelledby={`${tabsId}-tab-0`} hidden={section !== 'containers'}>
 			<div class="stack">
 				{#if troubled.length}
 					<Callout tone="danger" data-trouble message={t('These containers keep restarting or fail their health check: %s. Open one to see its logs.', troubled.map(c => c.name).join(', '))}>
@@ -428,10 +428,10 @@
 				{/each}
 			</div>
 		</div>
-		<div id={`${tabsId}-panel-1`} role="tabpanel" aria-labelledby={`${tabsId}-tab-1`} hidden={section !== 'compose'} tabindex="0">
+		<div id={`${tabsId}-panel-1`} role="tabpanel" aria-labelledby={`${tabsId}-tab-1`} hidden={section !== 'compose'}>
 			{#if section === 'compose'}<Compose {svc} compose={data.compose} {task} {output} {locked} onstart={composeStart} onreload={load} />{/if}
 		</div>
-		<div id={`${tabsId}-panel-2`} role="tabpanel" aria-labelledby={`${tabsId}-tab-2`} hidden={section !== 'images'} tabindex="0">
+		<div id={`${tabsId}-panel-2`} role="tabpanel" aria-labelledby={`${tabsId}-tab-2`} hidden={section !== 'images'}>
 			<Card flush>
 				<Toolbar label={t('Images')} count={t('%d unused', unused)} live={false}>
 					{#snippet actions()}
@@ -443,13 +443,13 @@
 					rowAttrs={i => ({ 'data-image': i.tags[0] || short(i.id) })} actions={imageActions} actionsLabel={t('Actions')} empty={t('No images')} />
 			</Card>
 		</div>
-		<div id={`${tabsId}-panel-3`} role="tabpanel" aria-labelledby={`${tabsId}-tab-3`} hidden={section !== 'resources'} tabindex="0">
+		<div id={`${tabsId}-panel-3`} role="tabpanel" aria-labelledby={`${tabsId}-tab-3`} hidden={section !== 'resources'}>
 			{#if section === 'resources'}<Resources {svc} networks={data.networks} volumes={data.volumes} {locked} onreload={load} />{/if}
 		</div>
-		<div id={`${tabsId}-panel-4`} role="tabpanel" aria-labelledby={`${tabsId}-tab-4`} hidden={section !== 'storage'} tabindex="0">
+		<div id={`${tabsId}-panel-4`} role="tabpanel" aria-labelledby={`${tabsId}-tab-4`} hidden={section !== 'storage'}>
 			{#if section === 'storage'}<Storage {svc} storage={data.storage} images={data.images} containers={data.containers} rawVolumes={data.rawVolumes} root={data.info.root} {locked} onreload={load} onlimitlogs={limitLogs} />{/if}
 		</div>
-		<div id={`${tabsId}-panel-5`} role="tabpanel" aria-labelledby={`${tabsId}-tab-5`} hidden={section !== 'settings'} tabindex="0">
+		<div id={`${tabsId}-panel-5`} role="tabpanel" aria-labelledby={`${tabsId}-tab-5`} hidden={section !== 'settings'}>
 			{#if section === 'settings'}<Settings {svc} root={data.info.root} mirrors={data.info.mirrors} rootStatus={data.rootStatus} hasData={!!(data.containers.length || data.volumes?.length)} {locked} onreload={load} onmigrate={migrateTo} />{/if}
 		</div>
 

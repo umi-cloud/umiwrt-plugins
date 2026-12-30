@@ -1,5 +1,5 @@
-# 编出全部 sight-app-* 包，生成签名的 apk 源与 catalog.json，发布到 gh-pages 的 sdk<N>/。
-# 设备上的 sight-ui 带着源地址与公钥：https://umi-cloud.github.io/umiwrt-plugins/sdk<N>/packages.adb
+# 编出全部 sight-app-* 包，生成签名的 apk 源与 catalog.json，发布到 gh-pages 与自建源（repo.chinac.net/apps/）。
+# 设备上的 sight 带着源地址与公钥：https://repo.chinac.net/apps/packages.adb
 name: 发布应用源
 
 on:
@@ -36,8 +36,7 @@ jobs:
             -v "$PWD:/src:ro" -v "$PWD/out:/out" \
             immortalwrt/sdk:x86-64-openwrt-25.12 sh /src/scripts/build-repo.sh /src /out
 
-      # 保留 gh-pages 上已有文件：旧的 sdk<N>/ 目录继续服务未升级的设备，
-      # 旧版本包保留到设备刷新索引为止
+      # 保留 gh-pages 上已有历史包，避免设备刷新索引前下载 404
       - name: 发布到 gh-pages
         uses: peaceiris/actions-gh-pages@v4
         with:
@@ -45,3 +44,32 @@ jobs:
           publish_dir: out
           keep_files: true
           commit_message: 发布应用源
+
+      # 可选自动同步到自建源（repo.chinac.net/apps/）；未配置 REPO_SSH_KEY 时跳过
+      - name: 同步到自建源 repo.chinac.net
+        env:
+          REPO_SSH_KEY: ${{ secrets.REPO_SSH_KEY }}
+          REPO_HOST: ${{ vars.REPO_HOST || '173.242.120.232' }}
+          REPO_USER: ${{ vars.REPO_USER || 'root' }}
+          REPO_PORT: ${{ vars.REPO_PORT || '22' }}
+          REPO_PATH: ${{ vars.REPO_PATH || '/srv/umiwrt-repo/apps' }}
+          REPO_HOST_KEY: ${{ vars.REPO_HOST_KEY }}
+        run: |
+          if [ -z "$REPO_SSH_KEY" ]; then
+            echo "未配置 REPO_SSH_KEY，跳过自建源同步（可稍后运行 scripts/sync-repo.sh 手动同步）"
+            exit 0
+          fi
+          key="$(mktemp)"
+          kh="$(mktemp)"
+          trap 'rm -f "$key" "$kh"' EXIT
+          printf '%s\n' "$REPO_SSH_KEY" > "$key"
+          chmod 600 "$key"
+          if [ -n "$REPO_HOST_KEY" ]; then
+            printf '%s\n' "$REPO_HOST_KEY" > "$kh"
+            ssh_opts="-i $key -p $REPO_PORT -o UserKnownHostsFile=$kh -o StrictHostKeyChecking=yes"
+          else
+            ssh_opts="-i $key -p $REPO_PORT -o StrictHostKeyChecking=accept-new"
+          fi
+          ssh $ssh_opts "$REPO_USER@$REPO_HOST" "mkdir -p '$REPO_PATH'"
+          rsync -av --chmod=D755,F644 -e "ssh $ssh_opts" out/ "$REPO_USER@$REPO_HOST:$REPO_PATH/"
+          ssh $ssh_opts "$REPO_USER@$REPO_HOST" "chown -R www-data:www-data '$REPO_PATH'"

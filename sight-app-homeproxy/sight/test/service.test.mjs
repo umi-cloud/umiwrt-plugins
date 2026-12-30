@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { shape, validateSubscriptions, previewLinks, importValues, sectionName, planImport, createHomeProxy } from '../src/service.js';
+import { coreUpdateState, isValidMirror } from '../src/core.js';
 
 const cfg = {
 	config: { '.type': 'homeproxy', main_node: 'n1', routing_mode: 'gfwlist' },
@@ -151,4 +152,47 @@ test('域名列表：只写有变化的列表，代理开着时重载；非法�
 	await svc.saveDomainLists({ proxy_list: ['a.example', 'b.example'], direct_list: [] }, cur, true);
 	assert.deepEqual(calls, [['acllist_write', { type: 'proxy_list', content: 'a.example\nb.example' }], ['setInitAction', { name: 'homeproxy', action: 'reload' }]]);
 	await assert.rejects(svc.saveDomainLists({ proxy_list: ['-bad'], direct_list: [] }, cur, false), /Invalid domain/);
+});
+
+test('sing-box 二进制更新：状态机、镜像校验、参数传递与上传安装', async () => {
+	assert.equal(isValidMirror(''), true);
+	assert.equal(isValidMirror('https://ghfast.top/'), true);
+	assert.equal(isValidMirror('http://insecure.example/'), false);
+	assert.equal(isValidMirror('https://evil.example/;rm -rf /'), false);
+
+	assert.equal(coreUpdateState({ supported: false }).kind, 'unsupported');
+	const idle = coreUpdateState({ supported: true, arch: 'arm64', has_apk: true, has_backup: true, backup_version: '1.14.11', task: null });
+	assert.deepEqual({ kind: idle.kind, arch: idle.arch, hasApk: idle.hasApk, hasBackup: idle.hasBackup, backupVersion: idle.backupVersion },
+		{ kind: 'idle', arch: 'arm64', hasApk: true, hasBackup: true, backupVersion: '1.14.11' });
+	const avail = coreUpdateState({ supported: true, arch: 'arm64', task: { action: 'check', source: 'binary', state: 'done', current: '1.14.11', latest: '1.14.12', finished: 100 } });
+	assert.deepEqual({ kind: avail.kind, source: avail.source, version: avail.version, current: avail.current },
+		{ kind: 'available', source: 'binary', version: '1.14.12', current: '1.14.11' });
+	const rb = coreUpdateState({ supported: true, arch: 'arm64', task: { action: 'rollback', source: 'binary', state: 'done', from: '1.14.12', current: '1.14.11', restarted: true, finished: 200 } });
+	assert.deepEqual({ kind: rb.kind, version: rb.version, restarted: rb.restarted }, { kind: 'rolled_back', version: '1.14.11', restarted: true });
+
+	const calls = [];
+	const svc = createHomeProxy({ call: async (o, m, p) => { calls.push([m, p]); return { started: true }; } }, {});
+	await svc.startCoreTask('upgrade', { source: 'binary', mirror: 'https://ghfast.top/', version: '1.14.12' });
+	await svc.startCoreTask('rollback');
+	await assert.rejects(svc.startCoreTask('check', { source: 'binary', mirror: 'http://bad' }), /Invalid mirror URL/);
+	await assert.rejects(svc.startCoreTask('check', { source: 'other' }), /Invalid update source/);
+	assert.deepEqual(calls, [
+		['core_start', { action: 'upgrade', source: 'binary', mirror: 'https://ghfast.top/', version: '1.14.12' }],
+		['core_start', { action: 'rollback' }],
+	]);
+
+	globalThis.sessionStorage = { getItem: k => k === 'sight.session' ? 'sid-123' : null };
+	try {
+		calls.length = 0;
+		let uploaded;
+		await svc.uploadCoreBinary(new Blob(['elf']), async (url, init) => {
+			uploaded = { url, fields: [...init.body.entries()].map(([k, v]) => [k, typeof v === 'string' ? v : 'blob']) };
+			return { ok: true };
+		});
+		assert.equal(uploaded.url, '/cgi-bin/cgi-upload');
+		assert.deepEqual(uploaded.fields, [['sessionid', 'sid-123'], ['filename', '/tmp/sing-box-upload'], ['filemode', '0600'], ['filedata', 'blob']]);
+		assert.deepEqual(calls, [['core_start', { action: 'install_upload' }]]);
+	} finally {
+		delete globalThis.sessionStorage;
+	}
 });

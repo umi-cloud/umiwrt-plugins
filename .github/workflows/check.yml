@@ -23,20 +23,20 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: 检出宿主 sight-ui（取 SDK 与构建脚本）
+      - name: 检出宿主 sight（取 SDK 与构建脚本）
         uses: actions/checkout@v7
         with:
-          repository: umi-cloud/sight-ui
-          path: _sight-ui
+          repository: umi-cloud/sight
+          path: _sight
 
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: 'npm'
-          cache-dependency-path: _sight-ui/package-lock.json
+          cache-dependency-path: _sight/package-lock.json
 
       - name: 安装宿主依赖
-        working-directory: _sight-ui
+        working-directory: _sight
         run: npm ci
 
       - name: 校验脚本语法、ACL JSON 与目录生成
@@ -46,10 +46,22 @@ jobs:
             head -n 1 "$s" | grep -q '/bin/sh' && sh -n "$s"
           done
           python3 -c '
-          import glob, json
+          import glob, json, re, sys
           for p in sorted(glob.glob("sight-app-*/root/usr/share/rpcd/acl.d/*.json")):
               json.load(open(p))
               print("ACL OK:", p)
+          ucode_files = (
+              glob.glob("sight-app-*/root/usr/share/rpcd/ucode/*")
+              + glob.glob("sight-app-*/root/usr/share/ucode/sight/*.uc")
+              + glob.glob("sight-app-*/root/etc/*/scripts/*.uc")
+          )
+          bad = []
+          for p in sorted(ucode_files):
+              for idx, line in enumerate(open(p), 1):
+                  if re.search(r"/[^/\n]*\(\?[:=!]", line):
+                      bad.append(f"{p}:{idx}")
+          if bad:
+              sys.exit("ucode POSIX ERE 不支持非捕获/环视分组: " + ", ".join(bad))
           '
           python3 scripts/catalog.py . /tmp/catalog.json
 
@@ -59,8 +71,8 @@ jobs:
             [ -d "$pkg/sight" ] || continue
             echo "=== 测试 $pkg ==="
             if ls "$pkg"/sight/test/*.test.mjs >/dev/null 2>&1; then
-              node --import "$PWD/_sight-ui/scripts/sdk-register.mjs" --test "$pkg"/sight/test/*.test.mjs
+              node --import "$PWD/_sight/scripts/sdk-register.mjs" --test "$pkg"/sight/test/*.test.mjs
             fi
             echo "=== 构建 $pkg ==="
-            node _sight-ui/scripts/plugin-build.mjs "$pkg" "/tmp/build-$pkg"
+            node _sight/scripts/plugin-build.mjs "$pkg" "/tmp/build-$pkg"
           done
